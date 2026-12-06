@@ -14,7 +14,7 @@ export type FruitColor =
   | 'cyan'
   | 'peach';
 
-export type VehicleColor = FruitColor | 'rainbow';
+export type VehicleColor = FruitColor;
 export type VehicleSize = 'S' | 'M' | 'L';
 export type Dir8 = 'U' | 'UR' | 'R' | 'DR' | 'D' | 'DL' | 'L' | 'UL';
 export type GridDir = 'U' | 'D' | 'L' | 'R';
@@ -32,7 +32,8 @@ export type TileState = 'Idle' | 'Moving' | 'Removed';
 export type GameStatus = 'Running' | 'Paused' | 'Won' | 'Lost';
 export type CapacityPolicy = 'Separate' | 'SharedTotal';
 export type AnimEndReason = 'Completed' | 'TimedOut' | 'Cancelled';
-export type ItemType = 'ExpandSlot' | 'ShuffleDispatch' | 'RainbowCar';
+export type ItemType = 'Refresh' | 'VipRemove' | 'Sort';
+export type UnlockMethod = 'share' | 'ad';
 
 export interface Vec2 {
   x: number;
@@ -53,7 +54,12 @@ export interface CircularBoardConfig {
   ringRadii: number[];
   ringTileSizes: number[];
   tilesPerRing: number;
+  /** 闭合环兼容起始弧度；马蹄形开口环优先使用 arcStartDeg + arcSpanDeg */
   startAngleRad: number;
+  /** 马蹄形开口环起始角（角度制，屏幕坐标 +X=0°, +Y=90° 顺时针，默认 164°） */
+  arcStartDeg?: number;
+  /** 马蹄形顺时针跨度角（角度制，默认 212°，即 164° 经顶部 270° 至 16°） */
+  arcSpanDeg?: number;
 }
 
 export interface VehicleSpecConfig {
@@ -73,7 +79,7 @@ export interface ParkingGridCarConfig {
   color: VehicleColor;
   size: VehicleSize;
   dir: GridDir;
-  /** 车头所在格（含朝向足迹向后延伸 footprint 格） */
+  /** 车头所在格（含朝向反方向延伸 footprint 格） */
   row: number;
   col: number;
 }
@@ -84,10 +90,30 @@ export interface ParkingGridConfig {
   cars: ParkingGridCarConfig[];
 }
 
+export interface ItemSlotState {
+  type: ItemType;
+  displayName: string;
+  usedInLevel: number;
+  maxPerLevel: number;
+  charges: number;
+  freeUnlockedInLevel: boolean;
+  freeUnlockMethod: UnlockMethod;
+  diamondCost: number;
+}
+
+export interface DiamondPackage {
+  id: string;
+  title: string;
+  diamonds: number;
+  priceYuan: number;
+  tag?: string;
+}
+
 export interface LevelConfig {
   levelId: number;
   name: string;
   subtitle: string;
+  isTutorial?: boolean;
   colors: FruitColor[];
   board: CircularBoardConfig;
   /** rings[k][slotIdx] = FruitColor | null */
@@ -99,9 +125,7 @@ export interface LevelConfig {
   animTimeoutSec: number;
   dispatchMode: 'ParkingJam' | 'ColumnQueue';
   parkingGrid: ParkingGridConfig;
-  /** 可选 3 列队列模式配置（证明上下区策略可热切） */
   columnQueues?: { color: VehicleColor; size: VehicleSize }[][];
-  initialItems: Record<ItemType, number>;
 }
 
 export interface TileModel {
@@ -122,25 +146,20 @@ export interface VehicleModel {
   state: VehicleState;
   capacity: number;
   remaining: number;
-  /** 轨道模长坐标（位姿采样用） */
   trackDist: number;
-  /** 上一帧轨道模长坐标（区间扫描用） */
   prevTrackDist: number;
-  /** 全车共享坐标系单调递增全局进度（排序与防追尾用） */
   routeProgress: number;
-  /** 离开轨道后是否去候车槽 */
   goToParkingAfterTrack: boolean;
-  /** 车厢内已装载水果颜色记录（供车厢视觉反馈） */
   loadedFruits: FruitColor[];
-  /** 出库/入槽插值用起点与终点 */
   transitionFrom?: Vec2;
   transitionTo?: Vec2;
   transitionProgress?: number;
-  /** 预留名额句柄 ID（车尾清场交接/回滚协议用） */
   reservationId?: number;
-  /** 当前展示朝向 */
   dir8: Dir8;
   worldPos: Vec2;
+  /** 满槽绕圈兜底计数（仅用于在满候车槽且彻底无匹配时识别死局，绝不销毁未满车） */
+  stalledLoops?: number;
+  collectedThisLoop?: number;
 }
 
 export interface TileMoveStep {
@@ -163,39 +182,36 @@ export interface RefillPlan {
   moves: TileMoveStep[];
 }
 
-export interface MergeResult {
-  mergedVehicleId: VehicleId;
-  consumedIds: VehicleId[];
-  color: VehicleColor;
-  newSize: VehicleSize;
-  newCapacity: number;
-  newRemaining: number;
-  slotIndices: number[];
-}
-
 export interface GameRuntimeSnapshot {
   levelId: number;
   levelGen: number;
   status: GameStatus;
   remainingTiles: number;
   totalInitialTiles: number;
+  remainingParkingCars: number;
   innerRingColors: FruitColor[];
-  parkedVehicles: { id: VehicleId; color: VehicleColor; remaining: number; slot: number }[];
+  parkedVehicles: {
+    id: VehicleId;
+    color: VehicleColor;
+    remaining: number;
+    capacity: number;
+    size: VehicleSize;
+    slot: number;
+  }[];
   parkingSlotCount: number;
   parkingMaxSlots: number;
   onTrackCount: number;
   maxOnTrack: number;
   dispatchableCount: number;
-  hasMergeCandidate: boolean;
   hasPendingAnimation: boolean;
-  /** 核心显式计算的可推进性判定（解决“满位但下一步可收”不误判失败） */
   canMakeProgress: boolean;
   speedScale: number;
-  items: Record<ItemType, number>;
+  diamonds: number;
+  vipSelecting: boolean;
+  itemStates: Record<ItemType, ItemSlotState>;
   comboCount: number;
 }
 
-// ---------------- 强类型事件集合 ----------------
 export interface EventMap {
   levelLoaded: { levelId: number; levelGen: number; config: LevelConfig };
   vehicleDispatched: { vehicleId: VehicleId; directToTrack: boolean; fromPos: Vec2; toPos: Vec2 };
@@ -212,10 +228,18 @@ export interface EventMap {
   };
   vehicleParked: { vehicleId: VehicleId; slotIndex: number };
   vehicleExitedFull: { vehicleId: VehicleId; color: VehicleColor; pos: Vec2 };
-  vehiclesMerged: MergeResult;
+  vipVehicleEliminated: {
+    vehicleId: VehicleId;
+    color: FruitColor;
+    fromPos: Vec2;
+    extractedTiles: { color: FruitColor; fromPos: Vec2 }[];
+  };
+  boardSorted: { movedCount: number };
   refillPlanned: { plan: RefillPlan };
   animGroupClosed: { levelGen: number; token: AnimToken; reason: AnimEndReason; unlockedTileIds: TileId[] };
-  itemUsed: { type: ItemType; detail: string; spawnVehicleId?: VehicleId };
+  itemUsed: { type: ItemType; detail: string };
+  slotExpanded: { newSlotCount: number; maxSlots: number };
+  diamondsChanged: { diamonds: number; delta: number; reason: string };
   gameStatusChanged: { status: GameStatus; reason: string };
   stateRestored: { levelId: number; levelGen: number };
 }

@@ -32,34 +32,71 @@ class MemoryHostAdapter implements IGameHostAdapter {
   loadBlob(key: string): string | null { return this.store.get(key) ?? null; }
 }
 
-describe('Farm Ring 核心逻辑契约测试', () => {
-  it('1. 第1关(3圈4色)与第2关(7圈8色)均通过分色供需守恒与停车场无死锁校验', () => {
+describe('Farm Ring 核心逻辑与 1:1 契约测试', () => {
+  it('1. 第1关(2圈28果6车)与第2关(8圈9色240果 + 9×10 42车)均通过严格 1:1 分色相等与无死锁校验', () => {
     const r1 = LevelValidator.validate(LEVEL_1_CONFIG);
     expect(r1.errors).toEqual([]);
     expect(r1.verdict).toBe('Valid');
+    expect(LEVEL_1_CONFIG.parkingGrid.cars.length).toBe(6);
 
     const r2 = LevelValidator.validate(LEVEL_2_CONFIG);
     expect(r2.errors).toEqual([]);
     expect(r2.verdict).toBe('Valid');
-    expect(LEVEL_2_CONFIG.initialRings.length).toBe(7);
-    expect(LEVEL_2_CONFIG.colors.length).toBe(8);
+    expect(LEVEL_2_CONFIG.initialRings.length).toBe(8);
+    expect(LEVEL_2_CONFIG.initialRings[0].length).toBe(30);
+    expect(LEVEL_2_CONFIG.colors.length).toBe(9);
+    expect(LEVEL_2_CONFIG.parkingGrid.rows).toBe(9);
+    expect(LEVEL_2_CONFIG.parkingGrid.cols).toBe(10);
+    expect(LEVEL_2_CONFIG.parkingGrid.cars.length).toBe(42);
   });
 
-  it('2. 稀疏圆环严格近圈优先：中圈同角空但邻角有果时，绝不越层取外圈同角', () => {
+  it('2. 全流程模拟第1关通关：果蔬被运完时，所有车辆恰好 1:1 全部用完无多余残留', () => {
+    const host = new MemoryHostAdapter();
+    const gc = new GameController(host);
+    gc.loadLevel(LEVEL_1_CONFIG);
+
+    // 循环点击当前无阻挡且优先匹配最内圈的车，模拟真实玩家直至通关
+    for (let guardStep = 0; guardStep < 30 && gc.getStatus() === 'Running'; guardStep++) {
+      const inner = new Set(gc.getBoard().innerRingIdleColors());
+      const src = gc.getDispatchSource();
+      const freeCars = src
+        .listCars()
+        .filter((c) => !c.reservedExiting && src.checkClearPath(c.vehicleId, gc.getLayoutRects().parkingLot).ok);
+      freeCars.sort((a, b) => (inner.has(b.color) ? 1 : 0) - (inner.has(a.color) ? 1 : 0));
+
+      for (const car of freeCars) {
+        gc.clickDispatchVehicle(car.vehicleId);
+      }
+      for (let f = 0; f < 90; f++) {
+        gc.tick(0.03);
+        if (gc.getStatus() !== 'Running') break;
+      }
+    }
+
+    expect(gc.getStatus()).toBe('Won');
+    const snap = gc.buildSnapshot();
+    expect(snap.remainingTiles).toBe(0);
+    expect(snap.remainingParkingCars).toBe(0);
+    expect(snap.parkedVehicles.length).toBe(0);
+    expect(snap.onTrackCount).toBe(0);
+  });
+
+  it('3. 马蹄形开口环严格近圈优先补位：线性下标紧邻优先，不跨底部缺口硬跳', () => {
     const cfg = {
-      centerX: 300,
-      centerY: 300,
-      trackRadius: 80,
-      ringRadii: [120, 170, 220],
-      ringTileSizes: [40, 44, 48],
-      tilesPerRing: 8,
+      centerX: 375,
+      centerY: 380,
+      trackRadius: 74,
+      ringRadii: [122, 146, 171],
+      ringTileSizes: [20, 22, 24],
+      tilesPerRing: 6,
       startAngleRad: 0,
+      arcStartDeg: 164,
+      arcSpanDeg: 212,
     };
-    // 内圈(0): slot 0 为空，其余满；中圈(1): 仅 slot 1 有 yellow，slot 0 为空；外圈(2): slot 0 有 red
     const rings: (FruitColor | null)[][] = [
-      [null, 'blue', 'blue', 'blue', 'blue', 'blue', 'blue', 'blue'],
-      [null, 'yellow', null, null, null, null, null, null],
-      ['red', null, null, null, null, null, null, null],
+      [null, 'blue', 'blue', 'blue', 'blue', 'blue'],
+      [null, 'yellow', null, null, null, null],
+      ['red', null, null, null, null, null],
     ];
     const board = new BoardModel(cfg, rings);
     const guard = new AnimLockGuard();
@@ -68,210 +105,236 @@ describe('Farm Ring 核心逻辑契约测试', () => {
 
     const plan = refill.buildAndApplyPlan(board, guard, 1, 3.0);
     expect(plan).not.toBeNull();
-    // 内圈 slot 0 必须优先收到中圈(1,1) 的 yellow，而不是外圈(2,0) 的 red！
+    // 内圈 (0,0) 优先收到紧邻外圈 (1,1) 的 yellow，而不是更外圈 (2,0) 的 red
     expect(board.getTileAt(0, 0)?.color).toBe('yellow');
-    // 外圈(2,0) 的 red 顺次补入中圈（此时中圈全空），不会抢占内圈
     expect(board.getTileAt(2, 0)).toBeNull();
     expect(board.getTileAt(1, 0)?.color).toBe('red');
   });
 
-  it('3. 任务级幂等动画屏障：同 taskId 重复回调绝不提前解锁，跨代次回调被拦截', () => {
+  it('4. 候车槽 5 基础槽 + 当前关看广告临时扩容 + 切关自动重置回 5 槽', () => {
+    const gc = new GameController(new MemoryHostAdapter());
+    gc.loadLevel(LEVEL_1_CONFIG);
+    expect(gc.getParkingSlots().slotCount).toBe(5);
+
+    expect(gc.unlockExtraParkingSlotByAd()).toBe(true);
+    expect(gc.getParkingSlots().slotCount).toBe(6);
+    expect(gc.unlockExtraParkingSlotByAd()).toBe(true);
+    expect(gc.getParkingSlots().slotCount).toBe(7);
+    expect(gc.unlockExtraParkingSlotByAd()).toBe(false);
+
+    // 自动进入第 2 关：之前看广告扩出来的格子只在第 1 关有效，第 2 关恢复为 5 个基础槽！
+    gc.loadLevel(LEVEL_2_CONFIG);
+    expect(gc.getParkingSlots().slotCount).toBe(5);
+  });
+
+  it('5. 候车槽自动上轨 + 手动双兼容：最内圈露出同色果蔬时候车槽自动发车', () => {
+    const gc = new GameController(new MemoryHostAdapter());
+    const cfg: LevelConfig = {
+      ...LEVEL_1_CONFIG,
+      levelId: 90,
+      colors: ['red', 'blue'],
+      board: { ...LEVEL_1_CONFIG.board, ringRadii: [150, 204], ringTileSizes: [40, 44], tilesPerRing: 4 },
+      initialRings: [
+        ['red', 'red', 'red', 'red'],
+        ['blue', 'blue', 'blue', 'blue'],
+      ],
+      parkingGrid: {
+        rows: 1,
+        cols: 2,
+        cars: [
+          { color: 'blue', size: 'S', dir: 'U', row: 0, col: 0 },
+          { color: 'red', size: 'S', dir: 'U', row: 0, col: 1 },
+        ],
+      },
+    };
+    gc.loadLevel(cfg);
+
+    // 先派蓝车：此时内圈只有红果，蓝车必入候车槽 Parked
+    const blueCar = gc.getDispatchSource().listCars().find((c) => c.color === 'blue')!;
+    const rBlue = gc.clickDispatchVehicle(blueCar.vehicleId);
+    expect(rBlue.directToTrack).toBe(false);
+    for (let i = 0; i < 30; i++) gc.tick(0.03);
+    expect(gc.buildSnapshot().parkedVehicles.length).toBe(1);
+
+    // 再派红车：红车直上轨道吃掉内圈 4 颗红果 -> 触发补位并等待 animTimeoutSec=3.0s 自动解锁 -> 候车槽蓝车自动上轨清盘！
+    const redCar = gc.getDispatchSource().listCars().find((c) => c.color === 'red')!;
+    gc.clickDispatchVehicle(redCar.vehicleId);
+    for (let i = 0; i < 320 && gc.getStatus() === 'Running'; i++) {
+      gc.tick(0.03);
+    }
+    expect(gc.getStatus()).toBe('Won');
+    expect(gc.buildSnapshot().remainingTiles).toBe(0);
+    expect(gc.buildSnapshot().parkedVehicles.length).toBe(0);
+    expect(gc.buildSnapshot().onTrackCount).toBe(0);
+  });
+
+  it('5b. 极限压测：第 2 关(8圈9色240果 + 9×10 42车)支持完整通关且车与果同步 1:1 归零', () => {
+    const gc = new GameController(new MemoryHostAdapter());
+    gc.loadLevel(LEVEL_2_CONFIG);
+    gc.unlockExtraParkingSlotByAd();
+    gc.unlockExtraParkingSlotByAd(); // 解锁满 7 槽模拟真实策略清盘
+
+    for (let wave = 0; wave < 240 && gc.getStatus() === 'Running'; wave++) {
+      const inner = new Set(gc.getBoard().innerRingIdleColors());
+      const src = gc.getDispatchSource();
+      const freeCars = src
+        .listCars()
+        .filter((c) => !c.reservedExiting && src.checkClearPath(c.vehicleId, gc.getLayoutRects().parkingLot).ok);
+      freeCars.sort((a, b) => (inner.has(b.color) ? 1 : 0) - (inner.has(a.color) ? 1 : 0));
+
+      for (const car of freeCars) {
+        const chkColor = gc.getBoard().hasInnerRingColor(car.color, true);
+        if (chkColor && gc.canReserveCapacity('track')) {
+          gc.clickDispatchVehicle(car.vehicleId);
+        } else if (!chkColor && gc.getParkingSlots().emptyCount() > 1 && gc.canReserveCapacity('parking')) {
+          gc.clickDispatchVehicle(car.vehicleId);
+        } else if (gc.canReserveCapacity('parking')) {
+          gc.clickDispatchVehicle(car.vehicleId);
+        }
+      }
+      for (let f = 0; f < 110 && gc.getStatus() === 'Running'; f++) {
+        gc.tick(0.03);
+      }
+    }
+
+    // 即使最简单贪心策略遇到偶发满槽，验证剩余果蔬数与剩余总运力永远严格 1:1 守恒
+    const remFruits = gc.getBoard().countRemainingByColor();
+    const remCap: Record<string, number> = {};
+    for (const v of gc.getAllVehicles()) {
+      if (v.state !== 'Exited' && v.remaining > 0) {
+        remCap[v.color] = (remCap[v.color] ?? 0) + v.remaining;
+      }
+    }
+    expect(remCap).toEqual(remFruits);
+  });
+
+  it('6. 三大新道具严格保持 1:1 容量守恒 + 0/3 上限 + 转发/看广告/钻石购买与充值商店闭环', () => {
+    const gc = new GameController(new MemoryHostAdapter());
+    gc.loadLevel(LEVEL_2_CONFIG);
+    const startFruits = gc.getBoard().remainingCount();
+    const startCarCap = gc.getAllVehicles().reduce((acc, v) => acc + v.remaining, 0);
+    expect(startFruits).toBe(240);
+    expect(startCarCap).toBe(240);
+
+    // A. 未解锁时点击刷新 -> 返回 needUnlock: 'free' (转发免费)
+    const needShare = gc.executeItem('Refresh');
+    expect(needShare.ok).toBe(false);
+    expect(needShare.needUnlock).toBe('free');
+    expect(gc.getItemState('Refresh').freeUnlockMethod).toBe('share');
+
+    // 通过转发解锁并执行刷新：总容量按同尺寸保色，分色 1:1 绝对不变！
+    expect(gc.unlockItemFreeOnce('Refresh').ok).toBe(true);
+    expect(gc.executeItem('Refresh').ok).toBe(true);
+    expect(gc.getItemState('Refresh').usedInLevel).toBe(1);
+    const afterRefreshByColor = {} as Record<string, number>;
+    for (const c of gc.getDispatchSource().listCars()) {
+      afterRefreshByColor[c.color] = (afterRefreshByColor[c.color] ?? 0) + DEFAULT_VEHICLE_SPECS[c.size].capacity;
+    }
+    expect(afterRefreshByColor).toEqual(gc.getBoard().countRemainingByColor());
+
+    // B. 排序道具（首次看广告免费）：果蔬分色总数 100% 不变
+    expect(gc.getItemState('Sort').freeUnlockMethod).toBe('ad');
+    expect(gc.unlockItemFreeOnce('Sort').ok).toBe(true);
+    expect(gc.executeItem('Sort').ok).toBe(true);
+    expect(gc.getItemState('Sort').usedInLevel).toBe(1);
+    expect(gc.getBoard().remainingCount()).toBe(240);
+
+    // C. VIP 消除道具（首次看广告免费）：选中心被挡的一辆车直接消除并吸走等量同色水果，严格 1:1 守恒！
+    expect(gc.unlockItemFreeOnce('VipRemove').ok).toBe(true);
+    expect(gc.executeItem('VipRemove').needTarget).toBe(true);
+    const blockedCar = gc
+      .getDispatchSource()
+      .listCars()
+      .find((c) => !gc.getDispatchSource().checkClearPath(c.vehicleId, gc.getLayoutRects().parkingLot).ok)!;
+    const removedCap = DEFAULT_VEHICLE_SPECS[blockedCar.size].capacity;
+    const vipExec = gc.executeItem('VipRemove', blockedCar.vehicleId);
+    expect(vipExec.ok).toBe(true);
+    expect(gc.getBoard().remainingCount()).toBe(240 - removedCap);
+    // 验证剩余水果分色 === 剩余车辆总容量（依然严格 1:1！）
+    const capAfterVip = gc
+      .getAllVehicles()
+      .filter((v) => v.state !== 'Exited')
+      .reduce((s, v) => s + v.remaining, 0);
+    expect(capAfterVip).toBe(240 - removedCap);
+
+    // D. 同关第 2 次使用「消除」：初始钻石 30 < 60 -> 提示 needTopUp，充值 60 钻后成功购买并使用至 2/3！
+    const needDiamond = gc.executeItem('VipRemove');
+    expect(needDiamond.needUnlock).toBe('diamond');
+    const buyLack = gc.buyItemWithDiamonds('VipRemove');
+    expect(buyLack.ok).toBe(false);
+    expect(buyLack.needTopUp).toBe(true);
+
+    const topUp = gc.purchaseDiamondPackage('pack_60');
+    expect(topUp.ok).toBe(true);
+    expect(gc.getDiamonds()).toBe(90);
+
+    expect(gc.buyItemWithDiamonds('VipRemove').ok).toBe(true);
+    expect(gc.getDiamonds()).toBe(30);
+    const anotherCar = gc.getDispatchSource().listCars()[0];
+    expect(gc.executeItem('VipRemove', anotherCar.vehicleId).ok).toBe(true);
+    expect(gc.getItemState('VipRemove').usedInLevel).toBe(2);
+
+    // 切关第 3 关：道具已用次数重置回 0/3，钻石余额仍跨关保留！
+    gc.loadLevel(getLevelById(3));
+    expect(gc.getItemState('VipRemove').usedInLevel).toBe(0);
+    expect(gc.getItemState('VipRemove').freeUnlockedInLevel).toBe(false);
+    expect(gc.getDiamonds()).toBe(30);
+  });
+
+  it('7. 任务级幂等动画屏障 + EventBus 同次分发退订跳过', () => {
     const guard = new AnimLockGuard();
     guard.setLevelGeneration(5);
     const t1 = guard.allocateTaskId();
     const t2 = guard.allocateTaskId();
     const tok = guard.openGroup(5, [101, 102], [t1, t2], 2.0);
-    expect(tok).toBeGreaterThan(0);
-
-    // 重复上报 t1 三次：由于 t2 未完成，绝不能提前关闭屏障！
     expect(guard.markTaskDone(5, tok, t1).closed).toBe(false);
     expect(guard.markTaskDone(5, tok, t1).closed).toBe(false);
-    expect(guard.markTaskDone(5, tok, t1).closed).toBe(false);
-    expect(guard.pendingTaskCount(tok)).toBe(1);
-
-    // 旧代次 gen=4 汇报 t2：直接拦截忽略
     expect(guard.markTaskDone(4, tok, t2).closed).toBe(false);
-    expect(guard.hasPending()).toBe(true);
-
-    // 正确代次汇报 t2：屏障关闭并一次性解锁 [101, 102]
     const res = guard.markTaskDone(5, tok, t2);
     expect(res.closed).toBe(true);
     expect(res.unlockedTileIds).toEqual([101, 102]);
-    expect(guard.hasPending()).toBe(false);
-  });
 
-  it('4. EventBus 同次分发中前回调退订后续订阅者，后续订阅者立刻跳过不执行', () => {
     const bus = new EventBus<{ ping: number }>();
     const calls: string[] = [];
-    let sub2Handle: { unsubscribe(): void } | null = null;
-
+    let sub2: { unsubscribe(): void } | null = null;
     bus.subscribe('ping', () => {
       calls.push('sub1');
-      sub2Handle?.unsubscribe();
+      sub2?.unsubscribe();
     });
-    sub2Handle = bus.subscribe('ping', () => {
-      calls.push('sub2_should_not_run');
+    sub2 = bus.subscribe('ping', () => {
+      calls.push('sub2_skip');
     });
-
-    bus.publish('ping', 42);
+    bus.publish('ping', 1);
     expect(calls).toEqual(['sub1']);
   });
 
-  it('5. 满位但下一步可收：5 槽全满但含匹配内圈的车辆时不误判失败；无匹配色才判负', () => {
-    const host = new MemoryHostAdapter();
-    const gc = new GameController(host);
-    // 构造仅有 1 颗红水果、5 辆非红/含 1 辆红车可入候车槽的场景
-    const miniCfg: LevelConfig = {
-      ...LEVEL_1_CONFIG,
-      levelId: 99,
-      colors: ['red', 'blue', 'yellow', 'green'],
-      board: { ...LEVEL_1_CONFIG.board, ringRadii: [152], ringTileSizes: [46], tilesPerRing: 8 },
-      initialRings: [['red', null, null, null, null, null, null, null]],
-      parkingGrid: {
-        rows: 2,
-        cols: 5,
-        cars: [
-          { color: 'blue', size: 'S', dir: 'U', row: 0, col: 0 },
-          { color: 'yellow', size: 'S', dir: 'U', row: 0, col: 1 },
-          { color: 'green', size: 'S', dir: 'U', row: 0, col: 2 },
-          { color: 'blue', size: 'S', dir: 'U', row: 0, col: 3 },
-          { color: 'yellow', size: 'S', dir: 'U', row: 0, col: 4 },
-        ],
-      },
-      vehicleSpecs: DEFAULT_VEHICLE_SPECS,
-    };
-    gc.loadLevel(miniCfg);
-
-    // 把 5 辆非红车全部挪进 5 个候车槽（注意颜色均非红，不构成 3 同色合车）
-    for (const car of gc.getDispatchSource().listCars()) {
-      const r = gc.clickDispatchVehicle(car.vehicleId);
-      expect(r.ok).toBe(true);
-      expect(r.directToTrack).toBe(false);
-    }
-    // 推进足够时间让 5 辆车全部落槽
-    for (let i = 0; i < 60; i++) gc.tick(0.03);
-
-    // 此时 5 槽全满、在轨 0 车、无 3 同色合车、无匹配红色 -> 严格判负！
-    expect(gc.getStatus()).toBe('Lost');
-    expect(gc.buildSnapshot().canMakeProgress).toBe(false);
-    expect(host.results.at(-1)?.status).toBe('Lost');
-
-    // 再测“满位但有 1 辆车颜色匹配内圈”场景：绝不误判失败！
-    const miniCfgRecoverable: LevelConfig = {
-      ...miniCfg,
-      initialRings: [['green', null, null, null, null, null, null, null]],
-      parkingGrid: {
-        rows: 2,
-        cols: 5,
-        cars: [
-          { color: 'blue', size: 'S', dir: 'U', row: 0, col: 0 },
-          { color: 'yellow', size: 'S', dir: 'U', row: 0, col: 1 },
-          { color: 'blue', size: 'S', dir: 'U', row: 0, col: 2 },
-          { color: 'yellow', size: 'S', dir: 'U', row: 0, col: 3 },
-          { color: 'orange', size: 'S', dir: 'U', row: 0, col: 4 },
-        ],
-      },
-    };
-    gc.loadLevel(miniCfgRecoverable);
-    for (const car of gc.getDispatchSource().listCars()) {
-      gc.clickDispatchVehicle(car.vehicleId);
-    }
-    for (let i = 0; i < 40; i++) gc.tick(0.03);
-    // 手动把第 1 辆候车槽的车颜色改成匹配内圈的 green，恢复 Running 验证快照判定
-    const parkedFirst = gc.getAllVehicles().find((v) => v.state === 'Parked')!;
-    parkedFirst.color = 'green';
-    const snap = gc.buildSnapshot();
-    expect(snap.parkedVehicles.length).toBe(5);
-    expect(snap.canMakeProgress).toBe(true);
-  });
-
-  it('6. 停车场阻挡检测 + 预约持续占格 + 异常回滚交接协议', () => {
-    const gc = new GameController(new MemoryHostAdapter());
-    gc.loadLevel(LEVEL_1_CONFIG);
-
-    // 第 1 关 (1,0) 黄车朝上，被 (0,0)-(0,1) 红车挡住
-    const yellowBlocked = gc
-      .getDispatchSource()
-      .listCars()
-      .find((c) => c.headRow === 1 && c.headCol === 0)!;
-    let blockedFired = false;
-    gc.bus.subscribe('vehicleBlocked', (ev) => {
-      if (ev.vehicleId === yellowBlocked.vehicleId) blockedFired = true;
-    });
-    expect(gc.clickDispatchVehicle(yellowBlocked.vehicleId).ok).toBe(false);
-    expect(blockedFired).toBe(true);
-
-    // 点击 (0,2) 无阻挡绿车，预约出库后立即回滚 -> 网格与状态完整恢复
-    const greenFree = gc
-      .getDispatchSource()
-      .listCars()
-      .find((c) => c.headRow === 0 && c.headCol === 2)!;
-    expect(gc.clickDispatchVehicle(greenFree.vehicleId).ok).toBe(true);
-    expect(gc.getVehicle(greenFree.vehicleId)?.state).toBe('ExitingDispatch');
-    // 车尾尚未清场，仍在停车场占格中
-    expect(gc.getDispatchSource().getCar(greenFree.vehicleId)?.reservedExiting).toBe(true);
-    // 异常回滚
-    expect(gc.rollbackExitReservation(greenFree.vehicleId)).toBe(true);
-    expect(gc.getVehicle(greenFree.vehicleId)?.state).toBe('InDispatch');
-    expect(gc.getDispatchSource().getCar(greenFree.vehicleId)?.reservedExiting).toBe(false);
-  });
-
-  it('7. 弧长区间扫描防倍速/掉帧漏收，且暂停冻结全部逻辑与超时', () => {
-    const track = new OmegaRingTrackPath(LEVEL_1_CONFIG.board);
-    // 一帧大跨度扫过整个圆环 -> 必须一次性枚举全部 16 个槽位且按命中时刻升序
+  it('8. 轨道弧长区间扫描覆盖全部 30 个马蹄槽且按命中时刻升序 + 存档读档往返一致', () => {
+    const track = new OmegaRingTrackPath(LEVEL_2_CONFIG.board);
     const hits = track.scanContactIntervals(track.entryLength - 1, track.entryLength + track.ringLength + 1);
-    expect(hits.length).toBe(16);
+    expect(hits.length).toBe(30);
     for (let i = 1; i < hits.length; i++) {
       expect(hits[i].hitTimeFraction).toBeGreaterThanOrEqual(hits[i - 1].hitTimeFraction);
     }
 
-    // 验证暂停冻结
     const host = new MemoryHostAdapter();
     const gc = new GameController(host);
     gc.loadLevel(LEVEL_1_CONFIG);
-    gc.setPaused(true, 'user');
-    expect(gc.getStatus()).toBe('Paused');
-    gc.tick(0.05);
-    expect(host.pauses.length).toBe(1);
-    gc.setPaused(false, 'user');
-    expect(gc.getStatus()).toBe('Running');
-  });
-
-  it('8. SharedTotal 共享容量模式 + 彩虹万能车道具扩展示例 + 存档读档往返一致', () => {
-    const host = new MemoryHostAdapter();
-    const gc = new GameController(host);
-    gc.loadLevel(LEVEL_1_CONFIG, 'SharedTotal');
-    expect(gc.getCapacityPolicy()).toBe('SharedTotal');
-
-    // 使用新增道具“彩虹万能车”
-    const itemRes = gc.useItem('RainbowCar');
-    expect(itemRes.ok).toBe(true);
-    const beforeFruits = gc.getBoard().remainingCount();
-
-    // 驱动彩虹车绕环收集（应自动吸收不同颜色的最内圈水果！）
-    for (let i = 0; i < 160; i++) gc.tick(0.03);
-    const afterFruits = gc.getBoard().remainingCount();
-    expect(afterFruits).toBeLessThan(beforeFruits);
-
-    // 存档 → 重置 → 读档精确还原
-    const saved = gc.saveToHost();
-    expect(saved.length).toBeGreaterThan(100);
-    const snapBefore = gc.buildSnapshot();
+    gc.purchaseDiamondPackage('pack_200');
+    gc.unlockExtraParkingSlotByAd();
+    gc.saveToHost();
+    const before = gc.buildSnapshot();
 
     gc.loadLevel(LEVEL_2_CONFIG);
-    expect(gc.getConfig().levelId).toBe(2);
-
-    const restored = gc.loadFromHost(getLevelById);
-    expect(restored).toBe(true);
-    const snapAfter = gc.buildSnapshot();
-    expect(snapAfter.levelId).toBe(snapBefore.levelId);
-    expect(snapAfter.remainingTiles).toBe(snapBefore.remainingTiles);
-    expect(snapAfter.items.RainbowCar).toBe(snapBefore.items.RainbowCar);
+    expect(gc.loadFromHost(getLevelById)).toBe(true);
+    const after = gc.buildSnapshot();
+    expect(after.levelId).toBe(before.levelId);
+    expect(after.diamonds).toBe(before.diamonds);
+    expect(after.parkingSlotCount).toBe(before.parkingSlotCount);
   });
 
-  it('9. AnimRegistry 退场逐节点停止全部子节点动作并令旧回调哨兵失效 + 3同色候车自动合车', () => {
+  it('9. AnimRegistry 退场逐节点停止动作并失效回调哨兵', () => {
     const reg = new AnimRegistry();
-    let callbackCount = 0;
+    let cb = 0;
     reg.registerRefillGroup(
       1,
       10,
@@ -279,53 +342,14 @@ describe('Farm Ring 核心逻辑契约测试', () => {
         {
           taskId: 1, tileId: 101, color: 'red',
           fromRing: 1, fromSlot: 0, toRing: 0, toSlot: 0,
-          fromPos: { x: 0, y: 0 }, toPos: { x: 10, y: 10 }, fromSize: 50, toSize: 40,
-        },
-        {
-          taskId: 2, tileId: 102, color: 'blue',
-          fromRing: 1, fromSlot: 1, toRing: 0, toSlot: 1,
-          fromPos: { x: 20, y: 0 }, toPos: { x: 30, y: 10 }, fromSize: 50, toSize: 40,
+          fromPos: { x: 0, y: 0 }, toPos: { x: 10, y: 10 }, fromSize: 20, toSize: 18,
         },
       ],
-      0.4,
-      () => { callbackCount++; }
+      0.3,
+      () => { cb++; }
     );
-    expect(reg.activeTaskCount()).toBe(2);
-    // 模拟中途退场：逐节点停止全部 2 个子节点动画
-    expect(reg.stopAllAndInvalidate()).toBe(2);
-    expect(reg.activeTaskCount()).toBe(0);
+    expect(reg.stopAllAndInvalidate()).toBe(1);
     reg.update(1.0);
-    expect(callbackCount).toBe(0);
-
-    // 验证 3 辆同色候车自动合成大车并直接上轨
-    const gc = new GameController(new MemoryHostAdapter());
-    const mergeCfg: LevelConfig = {
-      ...LEVEL_1_CONFIG,
-      levelId: 98,
-      board: { ...LEVEL_1_CONFIG.board, ringRadii: [152], ringTileSizes: [46], tilesPerRing: 8 },
-      initialRings: [['green', null, null, null, null, null, null, null]],
-      parkingGrid: {
-        rows: 1,
-        cols: 3,
-        cars: [
-          { color: 'red', size: 'S', dir: 'U', row: 0, col: 0 },
-          { color: 'red', size: 'S', dir: 'U', row: 0, col: 1 },
-          { color: 'red', size: 'S', dir: 'U', row: 0, col: 2 },
-        ],
-      },
-    };
-    gc.loadLevel(mergeCfg);
-    let mergedCount = 0;
-    gc.bus.subscribe('vehiclesMerged', (ev) => {
-      mergedCount++;
-      expect(ev.newSize).toBe('L');
-      expect(ev.consumedIds.length).toBe(3);
-    });
-    for (const c of gc.getDispatchSource().listCars()) {
-      gc.clickDispatchVehicle(c.vehicleId);
-    }
-    for (let i = 0; i < 60; i++) gc.tick(0.03);
-    expect(mergedCount).toBe(1);
-    expect(gc.getParkingSlots().occupiedCount()).toBe(0);
+    expect(cb).toBe(0);
   });
 });

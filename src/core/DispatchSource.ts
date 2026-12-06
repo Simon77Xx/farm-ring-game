@@ -14,7 +14,6 @@ export interface DispatchCheckResult {
   ok: boolean;
   blockerId: VehicleId | null;
   dir: GridDir;
-  /** 沿直线驶出路径（从当前中心到边界出口点） */
   exitPoint: Vec2;
 }
 
@@ -28,12 +27,9 @@ export interface ParkingLotCar {
   color: VehicleColor;
   size: VehicleSize;
   dir: GridDir;
-  /** 车头所在格 */
   headRow: number;
   headCol: number;
-  /** 车身占用的全部网格坐标（含车头与向后延伸足迹） */
   footprint: GridCell[];
-  /** 是否已被预约出库（车尾尚未离开网格，仍占格避免冲突预约） */
   reservedExiting: boolean;
 }
 
@@ -43,19 +39,15 @@ export interface IDispatchSource {
   readonly cols: number;
   listCars(): ParkingLotCar[];
   getCar(vehicleId: VehicleId): ParkingLotCar | null;
-  /** 步骤 1：检查沿朝向直线出口通路（无阻挡且未被重复预约） */
   checkClearPath(vehicleId: VehicleId, worldRect: { x: number; y: number; w: number; h: number }): DispatchCheckResult;
-  /** 步骤 2：预约出库（锁住车辆状态，此时仍保留占格直到车尾清场） */
   reserveExit(vehicleId: VehicleId): boolean;
-  /** 步骤 3：车尾清场完成交接，正式从待选网格移除占格 */
   commitTailCleared(vehicleId: VehicleId): boolean;
-  /** 步骤 4（异常路径）：交接前失败回滚，撤销出库预约恢复原位 */
   rollbackExit(vehicleId: VehicleId): boolean;
-  /** 统计当前可直接无阻挡出库的车辆数 */
+  /** VIP 消除专用：无视前方阻挡直接移除车辆占格 */
+  forceRemoveCar(vehicleId: VehicleId): boolean;
   countDispatchable(): number;
-  /** 洗色道具：重排场上所有未出库车辆的颜色分布（保颜色集合守恒） */
-  shuffleColors(rng: () => number, priorityColors?: FruitColor[]): Map<VehicleId, VehicleColor>;
-  /** 计算网格内某辆车的渲染中心与尺寸 */
+  /** 刷新道具：同尺寸内重排颜色（严格保持各色总容量 1:1 守恒），优先把匹配内圈颜色换到无阻挡车上 */
+  shuffleSameSizeColors(rng: () => number, priorityColors?: FruitColor[]): Map<VehicleId, VehicleColor>;
   getCarWorldCenter(car: ParkingLotCar, rect: { x: number; y: number; w: number; h: number }): Vec2;
   serialize(): unknown;
   restore(data: unknown): void;
@@ -74,11 +66,6 @@ function dirDelta(d: GridDir): { dr: number; dc: number } {
   }
 }
 
-/**
- * 停车场带箭头挪车源（完整足迹占格与预约清场交接协议）：
- * - 完整建模 2D 网格、大/中/小车真实占格足迹、朝向与射线阻挡检测；
- * - 严格执行“检查通路 → 预留道路/候车名额 → 预约出库(持续占格) → 车尾清场 → 完成交接 / 异常回滚”协议。
- */
 export class ParkingJamSource implements IDispatchSource {
   readonly mode = 'ParkingJam' as const;
   readonly rows: number;
@@ -100,7 +87,6 @@ export class ParkingJamSource implements IDispatchSource {
       const { dr, dc } = dirDelta(c.dir);
       const footprint: GridCell[] = [];
       for (let step = 0; step < fpLen; step++) {
-        // 车头在 (row, col)，车身沿朝向反方向延伸
         const r = c.row - dr * step;
         const col = c.col - dc * step;
         if (r < 0 || r >= this.rows || col < 0 || col >= this.cols) {
@@ -177,9 +163,8 @@ export class ParkingJamSource implements IDispatchSource {
       r += dr;
       c += dc;
     }
-    // 计算驶出网格边界外侧的目标交接点
     const center = this.getCarWorldCenter(car, worldRect);
-    const margin = 28;
+    const margin = 24;
     const exitPoint: Vec2 = {
       x: dc === -1 ? worldRect.x - margin : dc === 1 ? worldRect.x + worldRect.w + margin : center.x,
       y: dr === -1 ? worldRect.y - margin : dr === 1 ? worldRect.y + worldRect.h + margin : center.y,
@@ -197,6 +182,18 @@ export class ParkingJamSource implements IDispatchSource {
   commitTailCleared(vehicleId: VehicleId): boolean {
     const car = this.cars.get(vehicleId);
     if (!car || !car.reservedExiting) return false;
+    for (const cell of car.footprint) {
+      if (this.grid[cell.row][cell.col] === vehicleId) {
+        this.grid[cell.row][cell.col] = null;
+      }
+    }
+    this.cars.delete(vehicleId);
+    return true;
+  }
+
+  forceRemoveCar(vehicleId: VehicleId): boolean {
+    const car = this.cars.get(vehicleId);
+    if (!car || car.reservedExiting) return false;
     for (const cell of car.footprint) {
       if (this.grid[cell.row][cell.col] === vehicleId) {
         this.grid[cell.row][cell.col] = null;
@@ -224,37 +221,43 @@ export class ParkingJamSource implements IDispatchSource {
     return cnt;
   }
 
-  shuffleColors(rng: () => number, priorityColors?: FruitColor[]): Map<VehicleId, VehicleColor> {
-    const active = Array.from(this.cars.values()).filter((c) => !c.reservedExiting && c.color !== 'rainbow');
+  /**
+   * 严格 1:1 容量守恒洗色：只在相同 size（S 对 S、M 对 M、L 对 L）内互换颜色！
+   * 保证刷新后每种颜色的剩余车辆总容量纹丝不动，同时尽量把匹配内圈颜色换到无阻挡车上。
+   */
+  shuffleSameSizeColors(rng: () => number, priorityColors?: FruitColor[]): Map<VehicleId, VehicleColor> {
     const updated = new Map<VehicleId, VehicleColor>();
-    if (active.length <= 1) return updated;
+    const dummyRect = { x: 0, y: 0, w: this.cols * 50, h: this.rows * 50 };
+    const prioSet = new Set<VehicleColor>(priorityColors ?? []);
 
-    const pool = active.map((c) => c.color);
-    // Fisher-Yates 洗牌
-    for (let i = pool.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      [pool[i], pool[j]] = [pool[j], pool[i]];
+    for (const sz of ['S', 'M', 'L'] as const) {
+      const group = Array.from(this.cars.values()).filter(
+        (c) => !c.reservedExiting && c.size === sz
+      );
+      if (group.length <= 1) continue;
+
+      const pool = group.map((c) => c.color);
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+
+      if (prioSet.size > 0) {
+        const freeCars = group.filter((c) => this.checkClearPath(c.vehicleId, dummyRect).ok);
+        const blockedCars = group.filter((c) => !this.checkClearPath(c.vehicleId, dummyRect).ok);
+        pool.sort((a, b) => (prioSet.has(b) ? 1 : 0) - (prioSet.has(a) ? 1 : 0));
+        const ordered = [...freeCars, ...blockedCars];
+        ordered.forEach((car, idx) => {
+          car.color = pool[idx];
+          updated.set(car.vehicleId, car.color);
+        });
+      } else {
+        group.forEach((car, idx) => {
+          car.color = pool[idx];
+          updated.set(car.vehicleId, car.color);
+        });
+      }
     }
-
-    // 尽量把匹配当前最内圈的颜色换到当前无阻挡可出库的车辆上，提升道具实用爽感
-    if (priorityColors && priorityColors.length > 0) {
-      const dummyRect = { x: 0, y: 0, w: this.cols * 50, h: this.rows * 50 };
-      const freeCars = active.filter((c) => this.checkClearPath(c.vehicleId, dummyRect).ok);
-      const blockedCars = active.filter((c) => !this.checkClearPath(c.vehicleId, dummyRect).ok);
-      const prioSet = new Set<VehicleColor>(priorityColors);
-      pool.sort((a, b) => (prioSet.has(b) ? 1 : 0) - (prioSet.has(a) ? 1 : 0));
-      const ordered = [...freeCars, ...blockedCars];
-      ordered.forEach((car, idx) => {
-        car.color = pool[idx];
-        updated.set(car.vehicleId, car.color);
-      });
-      return updated;
-    }
-
-    active.forEach((car, idx) => {
-      car.color = pool[idx];
-      updated.set(car.vehicleId, car.color);
-    });
     return updated;
   }
 
@@ -286,9 +289,6 @@ export class ParkingJamSource implements IDispatchSource {
   }
 }
 
-/**
- * 3 列队列发车源（保留作为 IDispatchSource 第二策略实现，证明上下区域可独立热切换复用）
- */
 export class ColumnQueueSource implements IDispatchSource {
   readonly mode = 'ColumnQueue' as const;
   readonly rows = 3;
@@ -389,6 +389,17 @@ export class ColumnQueueSource implements IDispatchSource {
     return false;
   }
 
+  forceRemoveCar(vehicleId: VehicleId): boolean {
+    for (const q of this.queues) {
+      const idx = q.findIndex((c) => c.vehicleId === vehicleId);
+      if (idx >= 0 && !q[idx].reservedExiting) {
+        q.splice(idx, 1);
+        return true;
+      }
+    }
+    return false;
+  }
+
   rollbackExit(vehicleId: VehicleId): boolean {
     for (const q of this.queues) {
       if (q[0]?.vehicleId === vehicleId && q[0].reservedExiting) {
@@ -405,18 +416,20 @@ export class ColumnQueueSource implements IDispatchSource {
     return n;
   }
 
-  shuffleColors(rng: () => number): Map<VehicleId, VehicleColor> {
-    const all = this.queues.flat().filter((c) => !c.reservedExiting && c.color !== 'rainbow');
-    const pool = all.map((c) => c.color);
-    for (let i = pool.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      [pool[i], pool[j]] = [pool[j], pool[i]];
-    }
+  shuffleSameSizeColors(rng: () => number): Map<VehicleId, VehicleColor> {
     const map = new Map<VehicleId, VehicleColor>();
-    all.forEach((c, idx) => {
-      c.color = pool[idx];
-      map.set(c.vehicleId, c.color);
-    });
+    for (const sz of ['S', 'M', 'L'] as const) {
+      const all = this.queues.flat().filter((c) => !c.reservedExiting && c.size === sz);
+      const pool = all.map((c) => c.color);
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+      all.forEach((c, idx) => {
+        c.color = pool[idx];
+        map.set(c.vehicleId, c.color);
+      });
+    }
     return map;
   }
 

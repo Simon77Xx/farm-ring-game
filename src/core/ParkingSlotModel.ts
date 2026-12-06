@@ -1,22 +1,17 @@
-import type { VehicleColor, VehicleId, VehicleModel } from './types';
-
-export interface MergeCandidate {
-  color: VehicleColor;
-  vehicleIds: VehicleId[];
-  slotIndices: number[];
-}
+import type { VehicleId } from './types';
 
 /**
- * 物理候车槽唯一权威数据源：
- * - 用 VehicleId | null 明确区分空槽与有效车辆 ID（杜绝 0 冲突）；
- * - 内置 maxSlots 扩位上限与重复请求校验；
- * - 负责检测候车槽中是否凑齐 3 辆同色未满载车辆。
+ * 中间候车槽唯一权威数据源：
+ * - 默认 5 个基础槽位，右侧额外 2 个为当前关临时广告扩容槽位（maxSlots = 7）；
+ * - 切关时通过构造函数重置回 baseSlots（5 个），保障扩出来的格子仅在当前关有效。
  */
 export class ParkingSlotModel {
   private slots: (VehicleId | null)[];
+  readonly baseSlots: number;
   readonly maxSlots: number;
 
-  constructor(baseSlots = 5, maxSlots = 6) {
+  constructor(baseSlots = 5, maxSlots = 7) {
+    this.baseSlots = baseSlots;
     this.maxSlots = Math.max(baseSlots, maxSlots);
     this.slots = Array.from({ length: baseSlots }, () => null);
   }
@@ -58,7 +53,6 @@ export class ParkingSlotModel {
   }
 
   occupyEmpty(vehicleId: VehicleId): number {
-    // 防止同一辆车重复占位
     const existing = this.slots.indexOf(vehicleId);
     if (existing >= 0) return existing;
     const emptyIdx = this.slots.indexOf(null);
@@ -72,28 +66,6 @@ export class ParkingSlotModel {
     if (idx < 0) return false;
     this.slots[idx] = null;
     return true;
-  }
-
-  /** 查找候车槽中是否凑齐 3 辆同色未满载车辆（彩虹车不参与三合一） */
-  findThreeSameColor(vehicles: Map<VehicleId, VehicleModel>): MergeCandidate | null {
-    const groups = new Map<VehicleColor, { ids: VehicleId[]; slots: number[] }>();
-    for (let i = 0; i < this.slots.length; i++) {
-      const vid = this.slots[i];
-      if (vid === null) continue;
-      const v = vehicles.get(vid);
-      if (!v || v.state !== 'Parked' || v.color === 'rainbow') continue;
-      let g = groups.get(v.color);
-      if (!g) {
-        g = { ids: [], slots: [] };
-        groups.set(v.color, g);
-      }
-      g.ids.push(vid);
-      g.slots.push(i);
-      if (g.ids.length === 3) {
-        return { color: v.color, vehicleIds: g.ids, slotIndices: g.slots };
-      }
-    }
-    return null;
   }
 
   serialize(): { slots: (VehicleId | null)[]; maxSlots: number } {

@@ -1,3 +1,4 @@
+import type { AnimLockGuard } from './AnimLockGuard';
 import type {
   AnimToken,
   CircularBoardConfig,
@@ -7,7 +8,6 @@ import type {
   TileMoveStep,
   Vec2,
 } from './types';
-import type { AnimLockGuard } from './AnimLockGuard';
 
 export interface IRefillStrategy {
   /** 计算本轮补位计划，并在逻辑层立即落位并加 Moving 锁 */
@@ -20,9 +20,10 @@ export interface IRefillStrategy {
 }
 
 /**
- * 多层同心环棋盘唯一数据源：
- * - 维护 rings[ringIdx][slotIdx] -> TileId | null
- * - 精确计算每层 (ring, slot) 的极坐标与缩放尺寸
+ * 多层同心环 / Ω 马蹄形开口环棋盘唯一数据源：
+ * - 支持全圆环与马蹄形开口环（通过 arcStartDeg / arcSpanDeg 配置）；
+ * - 维护 rings[ringIdx][slotIdx] -> TileId | null 与精确极坐标计算；
+ * - 提供“排序”道具的保总量聚类重排与“VIP消除”的同色抽取能力。
  */
 export class BoardModel {
   readonly config: CircularBoardConfig;
@@ -34,6 +35,15 @@ export class BoardModel {
   constructor(config: CircularBoardConfig, initialRings: (FruitColor | null)[][]) {
     this.config = config;
     this.reset(initialRings);
+  }
+
+  get isOpenArc(): boolean {
+    return (
+      typeof this.config.arcStartDeg === 'number' &&
+      typeof this.config.arcSpanDeg === 'number' &&
+      this.config.arcSpanDeg > 0 &&
+      this.config.arcSpanDeg < 359
+    );
   }
 
   reset(initialRings: (FruitColor | null)[][]): void {
@@ -78,9 +88,20 @@ export class BoardModel {
     return this.initialCount;
   }
 
+  computeSlotAngleRad(slot: number): number {
+    const N = Math.max(1, this.config.tilesPerRing);
+    if (this.isOpenArc) {
+      const startDeg = this.config.arcStartDeg!;
+      const spanDeg = this.config.arcSpanDeg!;
+      const ratio = N > 1 ? slot / (N - 1) : 0.5;
+      return ((startDeg + spanDeg * ratio) * Math.PI) / 180;
+    }
+    return this.config.startAngleRad + (2 * Math.PI * slot) / N;
+  }
+
   computeSlotPos(ring: number, slot: number): Vec2 {
     const r = this.config.ringRadii[ring] ?? this.config.trackRadius + 50 + ring * 45;
-    const ang = this.config.startAngleRad + (2 * Math.PI * slot) / this.config.tilesPerRing;
+    const ang = this.computeSlotAngleRad(slot);
     return {
       x: this.config.centerX + r * Math.cos(ang),
       y: this.config.centerY + r * Math.sin(ang),
@@ -117,7 +138,17 @@ export class BoardModel {
     return n;
   }
 
-  /** 获取最内圈当前处于 Idle（可收集）状态的水果颜色集合 */
+  /** 分色统计当前场上未移除的所有果蔬 */
+  countRemainingByColor(): Record<FruitColor, number> {
+    const counts = {} as Record<FruitColor, number>;
+    for (const t of this.tiles.values()) {
+      if (t.state !== 'Removed') {
+        counts[t.color] = (counts[t.color] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }
+
   innerRingIdleColors(): FruitColor[] {
     const set = new Set<FruitColor>();
     const row = this.rings[0];
@@ -129,20 +160,29 @@ export class BoardModel {
     return Array.from(set);
   }
 
-  /** 判断最内圈（含正在补位中的果蔬可选）是否存在匹配颜色 */
-  hasInnerRingColor(color: FruitColor | 'rainbow', includeMoving = false): boolean {
+  countInnerRingColor(color: FruitColor): number {
+    const row = this.rings[0];
+    if (!row) return 0;
+    let cnt = 0;
+    for (let i = 0; i < row.length; i++) {
+      const t = this.getTileAt(0, i);
+      if (t && t.state === 'Idle' && t.color === color) cnt++;
+    }
+    return cnt;
+  }
+
+  hasInnerRingColor(color: FruitColor, includeMoving = false): boolean {
     const row = this.rings[0];
     if (!row) return false;
     for (let i = 0; i < row.length; i++) {
       const t = this.getTileAt(0, i);
       if (!t || t.state === 'Removed') continue;
       if (!includeMoving && t.state !== 'Idle') continue;
-      if (color === 'rainbow' || t.color === color) return true;
+      if (t.color === color) return true;
     }
     return false;
   }
 
-  /** 逻辑层移除单颗果蔬（由 CollectController 成组校验后调用） */
   removeTile(id: TileId): TileModel | null {
     const t = this.tiles.get(id);
     if (!t || t.state !== 'Idle') return null;
@@ -154,7 +194,83 @@ export class BoardModel {
     return t;
   }
 
-  /** 逻辑层移动果蔬到目标环位并标记 Moving 锁 */
+  /**
+   * 供 VIP 消除道具使用：按由内向外（优先最内圈或由外而内？从最内圈暴露处或外圈同步抽取指定数量同色果蔬），
+   * 严格保持“剩余果蔬 === 剩余车辆总容量”的 1:1 守恒关系。
+   */
+  extractMatchingFruitsAnywhere(color: FruitColor, count: number): TileModel[] {
+    const removed: TileModel[] = [];
+    if (count <= 0) return removed;
+    const K = this.rings.length;
+    const N = this.config.tilesPerRing;
+    // 先取内圈匹配项，不足时继续往外圈逐层提取，保证吸完立即流畅补位
+    for (let k = 0; k < K && removed.length < count; k++) {
+      for (let i = 0; i < N && removed.length < count; i++) {
+        const t = this.getTileAt(k, i);
+        if (!t || t.state === 'Removed' || t.color !== color) continue;
+        t.state = 'Removed';
+        t.lockToken = 0;
+        this.rings[k][i] = null;
+        removed.push(t);
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * 排序道具核心算法（严格守恒：不增删任何一颗果蔬、不改变任何颜色总数量）：
+   * - 按 priorityColors 优先级对所有现存果蔬颜色排序成簇；
+   * - 自内圈 (ring=0) 向外圈 (ring=K-1) 填回当前已有果蔬占用的物理槽位，
+   *   使候车槽/可出库车辆所需的同色果蔬立即聚集到最内圈触发连收！
+   */
+  sortFruitsForPriority(priorityColors: FruitColor[]): number {
+    const occupiedSlots: { ring: number; slot: number; tile: TileModel }[] = [];
+    const K = this.rings.length;
+    const N = this.config.tilesPerRing;
+    for (let k = 0; k < K; k++) {
+      for (let i = 0; i < N; i++) {
+        const t = this.getTileAt(k, i);
+        if (t && t.state !== 'Removed') {
+          // 若此前处于 Moving 瞬态，先归拢解锁以保持逻辑整洁一致
+          t.state = 'Idle';
+          t.lockToken = 0;
+          occupiedSlots.push({ ring: k, slot: i, tile: t });
+        }
+      }
+    }
+    if (occupiedSlots.length <= 1) return 0;
+
+    // 统计各色现存实体并按优先级排序
+    const prioRank = new Map<FruitColor, number>();
+    priorityColors.forEach((c, idx) => {
+      if (!prioRank.has(c)) prioRank.set(c, idx);
+    });
+
+    const sortedTiles = occupiedSlots.map((o) => o.tile);
+    sortedTiles.sort((a, b) => {
+      const ra = prioRank.get(a.color) ?? 999;
+      const rb = prioRank.get(b.color) ?? 999;
+      if (ra !== rb) return ra - rb;
+      if (a.color !== b.color) return a.color.localeCompare(b.color);
+      return a.id - b.id;
+    });
+
+    let movedCount = 0;
+    for (let idx = 0; idx < occupiedSlots.length; idx++) {
+      const target = occupiedSlots[idx];
+      const tile = sortedTiles[idx];
+      if (tile.ring !== target.ring || tile.slot !== target.slot) movedCount++;
+      this.rings[target.ring][target.slot] = tile.id;
+      tile.ring = target.ring;
+      tile.slot = target.slot;
+      tile.logicalPos = this.computeSlotPos(target.ring, target.slot);
+      tile.targetSize = this.getRingTileSize(target.ring);
+      tile.state = 'Idle';
+      tile.lockToken = 0;
+    }
+    return movedCount;
+  }
+
   moveTileLogical(id: TileId, toRing: number, toSlot: number, lockToken: AnimToken): void {
     const t = this.tiles.get(id);
     if (!t || t.state === 'Removed') return;
@@ -170,7 +286,6 @@ export class BoardModel {
     t.lockToken = lockToken;
   }
 
-  /** 动画组完成后统一解锁 */
   unlockTiles(tileIds: TileId[], token: AnimToken): void {
     for (const id of tileIds) {
       const t = this.tiles.get(id);
@@ -181,7 +296,6 @@ export class BoardModel {
     }
   }
 
-  /** 导出当前各环层状态用于存档 */
   serializeRings(): (FruitColor | null)[][] {
     return this.rings.map((row) =>
       row.map((id) => {
@@ -194,12 +308,10 @@ export class BoardModel {
 }
 
 /**
- * 严格“近圈优先”补位策略（相邻外圈优先，不足再跨层）：
- * - 对目标环 k（自内向外 k = 0, 1, ..., K-2）的每一个空位 (k, slot)：
- *   1. 从紧邻外圈 donorRing = k + 1 开始查找；
- *   2. 在 donorRing 中优先找同角位 slot；若为空，则按最小角距优先（顺时针打破平局）找最近非空 Idle 果蔬；
- *   3. 仅当 donorRing 整层全部耗尽为空后，才递增 donorRing 向更外圈取源！
- * - 这样既在满环时呈现整齐径向直落，又在稀疏混色残局 100% 严格遵守“相邻外圈优先，不足再跨层”。
+ * 严格“近圈优先”补位策略：
+ * - 自内向外 (k = 0 .. K-2) 扫描空位，优先从紧邻外圈 k+1 抽取；
+ * - 闭合环使用圆周角距，马蹄开口环使用线性下标角距（绝不跨底部开口硬跳）；
+ * - 仅当整层紧邻外圈耗尽后，才依次向更外层跨越。
  */
 export class RingNearFirstRefillStrategy implements IRefillStrategy {
   buildAndApplyPlan(
@@ -212,17 +324,12 @@ export class RingNearFirstRefillStrategy implements IRefillStrategy {
     const N = board.config.tilesPerRing;
     if (K <= 1) return null;
 
-    // 先在内存临时快照上规划所有级联移动（同一颗果蔬在本轮最多移动一步，形成最终起止点）
-    // 为保证逻辑清晰，从内向外逐层扫描：当 k 层有空位时，从最近非空外层拉入
     const pendingMoves: Omit<TileMoveStep, 'taskId'>[] = [];
-    // 记录本轮已占用的初始来源位置，但采用就地级联更新，让外圈补中圈、中圈补内圈一次到位
-    // 为避免单颗水果产生多段重叠位移，我们对“最终位置 != 初始位置”的每颗水果合并成一条单步位移！
     const originSnapshot = new Map<
       TileId,
       { ring: number; slot: number; pos: Vec2; size: number; color: FruitColor }
     >();
 
-    // 工作网格：存 TileId | null（仅允许 Idle 状态的果蔬参与补位，Moving 中不动）
     const work: (TileId | null)[][] = [];
     const movableIds = new Set<TileId>();
     for (let k = 0; k < K; k++) {
@@ -248,22 +355,31 @@ export class RingNearFirstRefillStrategy implements IRefillStrategy {
       work.push(row);
     }
 
+    const openArc = board.isOpenArc;
     const findBestDonorInRing = (donorRing: number, targetSlot: number): number => {
-      // 距离 0（同角位），然后顺时针 +d、逆时针 -d，同距顺时针优先
+      if (openArc) {
+        for (let d = 0; d < N; d++) {
+          const candidates = d === 0 ? [targetSlot] : [targetSlot + d, targetSlot - d];
+          for (const s of candidates) {
+            if (s < 0 || s >= N) continue;
+            const tid = work[donorRing][s];
+            if (tid !== null && movableIds.has(tid)) return s;
+          }
+        }
+        return -1;
+      }
+
       for (let d = 0; d <= Math.floor(N / 2); d++) {
         const candidates = d === 0 ? [targetSlot] : [(targetSlot + d) % N, (targetSlot - d + N) % N];
         for (const s of candidates) {
           const tid = work[donorRing][s];
-          if (tid !== null && movableIds.has(tid)) {
-            return s;
-          }
+          if (tid !== null && movableIds.has(tid)) return s;
         }
       }
       return -1;
     };
 
     let anyMoved = false;
-    // 自内向外逐层填补：每轮保证 k 层空位先由 k+1 层补满，k+1 层全空再看 k+2 层
     for (let k = 0; k < K - 1; k++) {
       for (let slot = 0; slot < N; slot++) {
         if (work[k][slot] !== null) continue;
@@ -282,7 +398,6 @@ export class RingNearFirstRefillStrategy implements IRefillStrategy {
 
     if (!anyMoved) return null;
 
-    // 汇总每颗实际发生位置变化的果蔬，合并为唯一一条 (origin -> final) 移动任务
     for (let k = 0; k < K; k++) {
       for (let i = 0; i < N; i++) {
         const tid = work[k][i];
@@ -318,7 +433,6 @@ export class RingNearFirstRefillStrategy implements IRefillStrategy {
     const token = lockGuard.openGroup(levelGen, tileIds, taskIds, timeoutSec);
     if (token === 0) return null;
 
-    // 先全部清空旧槽，再统一写入新槽并加 Moving 锁，防止同轮交换覆盖
     for (const m of moves) {
       board.moveTileLogical(m.tileId, m.toRing, m.toSlot, token);
     }

@@ -1,16 +1,16 @@
-import { LEVEL_1_CONFIG, LEVEL_2_CONFIG, getLevelById } from '../config/levels';
+import { getLevelById } from '../config/levels';
 import { GameController } from '../core/GameController';
 import { BrowserHostAdapter } from '../core/HostAdapter';
 import type { CapacityPolicy, ItemType } from '../core/types';
 import { AnimRegistry } from './AnimRegistry';
 import { AssetLoader } from './AssetLoader';
-import { CanvasRenderer } from './CanvasRenderer';
+import { CanvasRenderer, type ActiveModal } from './CanvasRenderer';
 import { SoundFX } from './SoundFX';
 
 /**
- * 视图与引擎场景适配器（主循环、资源与场景生命周期管理）：
- * - 统一管理 RAF 主循环、官方素材加载、EventBus 订阅、AnimRegistry 逐节点清理与触控转发；
- * - 监听前后台切换自动暂停，完整对接 IGameHostAdapter。
+ * 视图与场景适配器：
+ * - 自动闯关流转：第 1 关新手全清后自动倒计时进入第 2 关“难度飙升”；
+ * - 串联候车槽看广告临时扩容、底部 3 道具首次转发/广告解锁、第 2/3 次消耗钻石、钻石商店充值。
  */
 export class GameApp {
   readonly host = new BrowserHostAdapter();
@@ -24,6 +24,7 @@ export class GameApp {
   private rafId = 0;
   private lastTime = 0;
   private mounted = false;
+  private winAutoTimer = 0;
   private onStatsUpdate?: () => void;
 
   constructor(private readonly canvas: HTMLCanvasElement, onStatsUpdate?: () => void) {
@@ -38,7 +39,6 @@ export class GameApp {
     if (this.mounted) return;
     this.mounted = true;
 
-    // 绘制加载过渡画面
     this.drawLoading(0);
     await this.assets.loadAll((r) => this.drawLoading(r));
 
@@ -46,7 +46,7 @@ export class GameApp {
     this.bindInput();
     this.bindVisibilityPause();
 
-    const cfg = getLevelById(initialLevelId) ?? LEVEL_1_CONFIG;
+    const cfg = getLevelById(initialLevelId);
     this.core.loadLevel(cfg);
 
     this.lastTime = performance.now();
@@ -55,14 +55,19 @@ export class GameApp {
       const rawDt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
       this.lastTime = now;
 
-      const isRunning = this.core.getStatus() === 'Running';
+      this.updateModalTimers(rawDt);
+      this.updateAutoLevelTransition(rawDt);
+
+      const modalOpen = this.renderer.getActiveModal().type !== 'none';
+      const isRunning = this.core.getStatus() === 'Running' && !modalOpen;
       const scaledDt = isRunning ? rawDt * this.core.getSpeedScale() : 0;
 
-      // 逻辑与逐节点动画使用完全一致的 scaledDt，暂停时双双冻结
-      this.core.tick(rawDt);
+      if (!modalOpen) {
+        this.core.tick(rawDt);
+      }
       this.animRegistry.update(scaledDt);
       this.renderer.updateVisuals(rawDt, scaledDt);
-      this.renderer.render(this.ctx, this.core);
+      this.renderer.render(this.ctx, this.core, this.winAutoTimer);
       this.onStatsUpdate?.();
 
       this.rafId = requestAnimationFrame(loop);
@@ -73,7 +78,6 @@ export class GameApp {
   unmount(): void {
     this.mounted = false;
     cancelAnimationFrame(this.rafId);
-    // 严格遵守安全退场顺序：停循环 → 逐节点停止所有子节点动作并失效回调哨兵 → 清逻辑锁与事件
     this.animRegistry.stopAllAndInvalidate();
     this.renderer.clearEffects();
     this.core.dispose();
@@ -81,15 +85,61 @@ export class GameApp {
 
   switchLevel(levelId: number, policy?: CapacityPolicy): void {
     const cfg = getLevelById(levelId);
-    if (!cfg) return;
     this.animRegistry.stopAllAndInvalidate();
     this.renderer.clearEffects();
+    this.renderer.setActiveModal({ type: 'none' });
+    this.winAutoTimer = 0;
     this.core.loadLevel(cfg, policy ?? this.core.getCapacityPolicy());
-    this.renderer.showBanner(`已加载 ${cfg.name}`, 1.6);
+    this.renderer.setTutorialHint(Boolean(cfg.isTutorial));
+    if (levelId === 2) {
+      this.renderer.showLevelIntro('🔥 第 2 关 · 难度飙升！', '8 圈 9 色 240 颗果蔬 · 9×10 高密车阵', 2.4);
+    } else if (levelId > 2) {
+      this.renderer.showLevelIntro(`⚡ 第 ${levelId} 关`, '新一轮 1:1 高密挑战开始', 2.0);
+    }
   }
 
   restartLevel(): void {
     this.switchLevel(this.core.getConfig().levelId);
+  }
+
+  private updateAutoLevelTransition(rawDt: number): void {
+    if (this.core.getStatus() === 'Won' && this.winAutoTimer > 0) {
+      this.winAutoTimer = Math.max(0, this.winAutoTimer - rawDt);
+      if (this.winAutoTimer === 0) {
+        const nextId = this.core.getConfig().levelId + 1;
+        this.switchLevel(nextId);
+      }
+    }
+  }
+
+  private updateModalTimers(rawDt: number): void {
+    const m = this.renderer.getActiveModal();
+    if (m.type === 'unlock_prompt' && m.watchingProgress !== undefined) {
+      m.watchingProgress += rawDt / 1.1;
+      if (m.watchingProgress >= 1) {
+        this.completeUnlockPrompt(m);
+      }
+    }
+  }
+
+  private completeUnlockPrompt(m: Extract<ActiveModal, { type: 'unlock_prompt' }>): void {
+    this.renderer.setActiveModal({ type: 'none' });
+    if (m.purpose === 'expand_slot') {
+      if (this.core.unlockExtraParkingSlotByAd()) {
+        this.sound.playItem();
+        this.renderer.showBanner('当前关已临时解锁额外候车槽 +1！', 1.8);
+      }
+      return;
+    }
+
+    if (m.purpose === 'item_free' && m.itemType) {
+      const res = this.core.unlockItemFreeOnce(m.itemType);
+      if (res.ok) {
+        this.sound.playItem();
+        this.renderer.showBanner(res.detail, 1.6);
+        this.triggerItem(m.itemType);
+      }
+    }
   }
 
   private drawLoading(ratio: number): void {
@@ -110,17 +160,15 @@ export class GameApp {
   private bindCoreEvents(): void {
     const isAlive = () => this.mounted;
 
-    this.core.bus.subscribe('vehicleDispatched', (ev) => {
+    this.core.bus.subscribe('vehicleDispatched', () => {
       this.sound.playDispatch();
-      if (!ev.directToTrack) {
-        this.renderer.showBanner('最内圈暂无同色，车辆驶入候车槽暂存', 1.3);
-      }
+      this.renderer.setTutorialHint(false);
     }, isAlive);
 
     this.core.bus.subscribe('vehicleBlocked', (ev) => {
       this.sound.playBlocked();
       this.renderer.triggerBlockedShake(ev.vehicleId, ev.dir);
-      this.renderer.showBanner('前方被其他车辆挡住，请先挪开阻挡车！', 1.2);
+      this.renderer.showBanner('前方被其他车辆挡住，请先挪开阻挡车！', 1.1);
     }, isAlive);
 
     this.core.bus.subscribe('tileCollected', (ev) => {
@@ -130,16 +178,22 @@ export class GameApp {
 
     this.core.bus.subscribe('vehicleExitedFull', (ev) => {
       this.sound.playFullExit();
-      this.renderer.spawnBurst(ev.pos.x, ev.pos.y, '#facc15', 18);
-      this.renderer.spawnFloatText('满载出发!', ev.pos.x, ev.pos.y - 24, '#86efac', 26);
+      this.renderer.spawnBurst(ev.pos.x, ev.pos.y, '#facc15', 16);
+      this.renderer.spawnFloatText('满载出发!', ev.pos.x, ev.pos.y - 20, '#86efac', 24);
     }, isAlive);
 
-    this.core.bus.subscribe('vehiclesMerged', (ev) => {
-      this.sound.playMerge();
-      const midPos = this.core.getParkingSlotWorldPos(ev.slotIndices[1] ?? 2);
-      this.renderer.spawnBurst(midPos.x, midPos.y, '#facc15', 26);
-      this.renderer.spawnFloatText('3车合一 · 升级大车!', midPos.x, midPos.y - 36, '#fde047', 28);
-      this.renderer.showBanner('候车区 3 辆同色车自动合成超级大车并上轨！', 2.0);
+    this.core.bus.subscribe('vipVehicleEliminated', (ev) => {
+      this.sound.playFullExit();
+      this.renderer.spawnBurst(ev.fromPos.x, ev.fromPos.y, '#facc15', 22);
+      this.renderer.spawnFloatText('VIP 秒消!', ev.fromPos.x, ev.fromPos.y - 22, '#fef08a', 26);
+      for (const ft of ev.extractedTiles) {
+        this.renderer.spawnFlyFruit(ft.color, ft.fromPos, ev.fromPos, 4);
+      }
+    }, isAlive);
+
+    this.core.bus.subscribe('boardSorted', () => {
+      this.sound.playItem();
+      this.renderer.spawnBurst(375, 290, '#38bdf8', 22);
     }, isAlive);
 
     this.core.bus.subscribe('refillPlanned', ({ plan }) => {
@@ -147,7 +201,7 @@ export class GameApp {
         plan.levelGen,
         plan.token,
         plan.moves,
-        0.34,
+        0.30,
         (gen, tok, taskId) => {
           this.core.onAnimTaskFinished(gen, tok, taskId);
         }
@@ -161,20 +215,16 @@ export class GameApp {
     }, isAlive);
 
     this.core.bus.subscribe('itemUsed', (ev) => {
-      if (ev.type === 'RainbowCar') {
-        this.sound.playRainbow();
-        this.renderer.spawnBurst(375, 425, '#f472b6', 24);
-      } else {
-        this.sound.playItem();
-      }
-      this.renderer.showBanner(ev.detail, 1.8);
+      this.sound.playItem();
+      this.renderer.showBanner(ev.detail, 1.6);
     }, isAlive);
 
     this.core.bus.subscribe('gameStatusChanged', (ev) => {
       if (ev.status === 'Won') {
         this.sound.playWin();
-        this.renderer.spawnBurst(240, 360, '#facc15', 26);
-        this.renderer.spawnBurst(510, 360, '#4ade80', 26);
+        this.winAutoTimer = 1.6;
+        this.renderer.spawnBurst(240, 320, '#facc15', 26);
+        this.renderer.spawnBurst(510, 320, '#4ade80', 26);
       } else if (ev.status === 'Lost') {
         this.sound.playLose();
       }
@@ -183,7 +233,8 @@ export class GameApp {
     this.core.bus.subscribe('stateRestored', () => {
       this.animRegistry.stopAllAndInvalidate();
       this.renderer.clearEffects();
-      this.renderer.showBanner('已从存档完整恢复对局进度！', 1.8);
+      this.renderer.setActiveModal({ type: 'none' });
+      this.renderer.showBanner('已从存档恢复当前进度！', 1.6);
     }, isAlive);
   }
 
@@ -198,17 +249,13 @@ export class GameApp {
 
   handleLogicalClick(lx: number, ly: number): boolean {
     const regions = this.renderer.getHitRegions();
-    // 弹窗打开时优先响应弹窗按钮
-    const status = this.core.getStatus();
-    if (status !== 'Running') {
+    const modal = this.renderer.getActiveModal();
+
+    if (modal.type !== 'none' || this.core.getStatus() !== 'Running') {
       for (let i = regions.length - 1; i >= 0; i--) {
         const r = regions[i];
         if (r.kind === 'modal_btn' && lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h) {
           this.handleModalAction(r.action ?? '');
-          return true;
-        }
-        if (r.kind === 'hud_pause' && lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h) {
-          this.core.setPaused(false, 'user');
           return true;
         }
       }
@@ -222,22 +269,31 @@ export class GameApp {
         case 'hud_speed':
           this.core.setSpeedScale(this.core.getSpeedScale() > 1 ? 1 : 2);
           this.sound.playItem();
-          this.renderer.showBanner(`已切换至 ×${this.core.getSpeedScale()} 倍速`, 1.1);
+          this.renderer.showBanner(`已切换至 ×${this.core.getSpeedScale()} 倍速`, 1.0);
           return true;
-        case 'hud_pause':
-          this.core.setPaused(true, 'user');
+        case 'hud_settings':
+          this.renderer.setActiveModal({ type: 'settings' });
+          return true;
+        case 'hud_diamond_shop':
+          this.renderer.setActiveModal({ type: 'diamond_shop' });
           return true;
         case 'item':
           if (r.itemType) this.triggerItem(r.itemType);
           return true;
         case 'expand_slot':
-          this.triggerItem('ExpandSlot');
+          this.renderer.setActiveModal({
+            type: 'unlock_prompt',
+            purpose: 'expand_slot',
+            method: 'ad',
+            title: '观看激励广告扩容车位',
+            desc: '本关临时解锁额外候车槽 +1（进入下一关后恢复 5 槽）',
+          });
           return true;
         case 'parking_slot':
           if (r.vehicleId !== undefined) {
             const res = this.core.clickParkedVehicle(r.vehicleId);
             if (res.ok) this.sound.playDispatch();
-            else this.renderer.showBanner('当前轨道已满，请稍后再派车', 1.2);
+            else this.renderer.showBanner('当前轨道已满，请稍后再派车', 1.1);
           }
           return true;
         case 'dispatch_car':
@@ -245,39 +301,134 @@ export class GameApp {
             const res = this.core.clickDispatchVehicle(r.vehicleId);
             if (!res.ok && res.reason === 'parking_slots_full') {
               this.sound.playBlocked();
-              this.renderer.showBanner('候车槽已满！请点亮起的候车槽车辆或使用道具', 1.5);
+              this.renderer.showBanner('候车槽已满！可看广告解锁右侧车位或使用道具', 1.4);
             } else if (!res.ok && res.reason === 'track_capacity_full') {
               this.sound.playBlocked();
-              this.renderer.showBanner('轨道在途车辆已达上限，请稍候', 1.2);
+              this.renderer.showBanner('轨道车辆已满，请稍候', 1.1);
             }
           }
           return true;
       }
     }
+
+    // 若在 VIP 选车态点击空白处，取消选车态
+    if (this.core.isVipSelecting()) {
+      this.core.setVipSelecting(false);
+      this.renderer.showBanner('已取消 VIP 选车', 1.0);
+    }
     return false;
   }
 
   private triggerItem(type: ItemType): void {
-    const res = this.core.useItem(type);
-    if (!res.ok) {
-      this.sound.playBlocked();
-      this.renderer.showBanner(res.detail, 1.4);
+    const res = this.core.executeItem(type);
+    if (res.ok) {
+      if (res.needTarget) {
+        this.sound.playItem();
+        this.renderer.showBanner(res.detail, 2.2);
+      }
+      return;
     }
+
+    const st = this.core.getItemState(type);
+    if (res.needUnlock === 'free') {
+      const isShare = st.freeUnlockMethod === 'share';
+      this.renderer.setActiveModal({
+        type: 'unlock_prompt',
+        purpose: 'item_free',
+        method: st.freeUnlockMethod,
+        itemType: type,
+        title: isShare ? `转发免费解锁「${st.displayName}」` : `看广告免费解锁「${st.displayName}」`,
+        desc: isShare
+          ? `本关第 1 次转发好友即可免费获得「${st.displayName}」×1`
+          : `本关第 1 次观看广告即可免费获得「${st.displayName}」×1`,
+      });
+      return;
+    }
+
+    if (res.needUnlock === 'diamond') {
+      if (this.core.getDiamonds() >= st.diamondCost) {
+        this.renderer.setActiveModal({
+          type: 'unlock_prompt',
+          purpose: 'item_diamond',
+          method: 'diamond',
+          itemType: type,
+          costDiamonds: st.diamondCost,
+          title: `购买「${st.displayName}」×1`,
+          desc: `免费次数已用完，消耗 ${st.diamondCost} 钻石可再次使用（当前 💎 ${this.core.getDiamonds()}）`,
+        });
+      } else {
+        this.renderer.setActiveModal({
+          type: 'diamond_shop',
+          fromLabel: `购买「${st.displayName}」需 💎${st.diamondCost}`,
+        });
+      }
+      return;
+    }
+
+    this.sound.playBlocked();
+    this.renderer.showBanner(res.detail, 1.4);
   }
 
   private handleModalAction(action: string): void {
+    if (action === 'close_modal') {
+      this.renderer.setActiveModal({ type: 'none' });
+      return;
+    }
+    if (action === 'confirm_unlock') {
+      const m = this.renderer.getActiveModal();
+      if (m.type !== 'unlock_prompt') return;
+      if (m.method === 'diamond' && m.itemType) {
+        const buy = this.core.buyItemWithDiamonds(m.itemType);
+        this.renderer.setActiveModal({ type: 'none' });
+        if (buy.ok) {
+          this.sound.playItem();
+          this.triggerItem(m.itemType);
+        } else if (buy.needTopUp) {
+          this.renderer.setActiveModal({ type: 'diamond_shop', fromLabel: buy.detail });
+        }
+      } else {
+        // 触发 1.1s 模拟激励广告/转发进度条
+        m.watchingProgress = 0.02;
+      }
+      return;
+    }
+    if (action.startsWith('buy_pack:')) {
+      const pkgId = action.slice('buy_pack:'.length);
+      const res = this.core.purchaseDiamondPackage(pkgId);
+      if (res.ok) {
+        this.sound.playWin();
+        this.renderer.setActiveModal({ type: 'none' });
+        this.renderer.showBanner(`模拟充值成功！获得 💎 +${res.added}`, 1.8);
+      }
+      return;
+    }
+
     if (action === 'resume') {
       this.core.setPaused(false, 'user');
     } else if (action === 'restart') {
       this.restartLevel();
     } else if (action === 'next_level') {
-      const target = this.core.getConfig().levelId === 1 ? LEVEL_2_CONFIG.levelId : LEVEL_1_CONFIG.levelId;
-      this.switchLevel(target);
-    } else if (action === 'revive_rainbow') {
-      const res = this.core.useItem('RainbowCar');
-      if (!res.ok) {
-        this.restartLevel();
-      }
+      this.switchLevel(this.core.getConfig().levelId + 1);
+    } else if (action === 'save_game') {
+      this.core.saveToHost();
+      this.renderer.setActiveModal({ type: 'none' });
+      this.renderer.showBanner('已保存当前对局进度！', 1.5);
+    } else if (action === 'load_game') {
+      const ok = this.core.loadFromHost(getLevelById);
+      this.renderer.setActiveModal({ type: 'none' });
+      if (!ok) this.renderer.showBanner('暂无本地存档', 1.4);
+    } else if (action === 'toggle_sound') {
+      this.sound.enabled = !this.sound.enabled;
+      this.renderer.setActiveModal({ type: 'none' });
+      this.renderer.showBanner(this.sound.enabled ? '音效已开启' : '音效已关闭', 1.2);
+    } else if (action === 'revive_expand_slot') {
+      this.renderer.setActiveModal({
+        type: 'unlock_prompt',
+        purpose: 'expand_slot',
+        method: 'ad',
+        title: '看广告解锁额外候车槽复活',
+        desc: '立即临时开启额外候车槽 +1 继续通关',
+      });
     }
   }
 

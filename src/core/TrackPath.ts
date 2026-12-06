@@ -12,13 +12,10 @@ export interface ITrackPath {
   readonly ringLength: number;
   readonly exitLength: number;
   readonly totalLength: number;
+  readonly ringStartDeg: number;
+  readonly ringSweepDeg: number;
   sample(dist: number): TrackPose;
   getSlotContactDist(slotIndex: number): number;
-  /**
-   * 弧长区间接触扫描（防掉帧与倍速跨帧漏收）：
-   * 枚举 (prevDist, currDist] 内跨越的全部最内圈水果接触点，并按实际命中时刻升序排序，
-   * 避免掉帧或 ×2 倍速时一帧跨过收集窗口导致漏收或错序。
-   */
   scanContactIntervals(prevDist: number, currDist: number): ContactHit[];
 }
 
@@ -36,29 +33,39 @@ export function angleDegToDir8(deg: number): Dir8 {
 }
 
 /**
- * 贴合官方 `路线.png` 的 Ω 环形参数化轨道：
- * - 进场段：从左下斜引道平滑切入圆环底左侧；
- * - 收集环段：绕中心 (centerX, centerY) 顺时针运行完整 360°（覆盖所有 N 个内圈角位）；
- * - 离场段：从圆环底右侧沿右下斜引道驶出。
+ * 100% 贴合官方 `track_omega.png` 灰度路面中心线的参数化轨道：
+ * - 官方图 (1414×658) 实测：拱心 (697.5, 271.0)，路面中心半径 R_img = 207.0，路宽 W_img = 125.0；
+ * - 进场段：从左下斜道中心线 (155, 585) 沿道路切向平滑驶入圆拱左侧 (145°)；
+ * - 收集环段：严格沿着圆拱灰色中心线（半径 R）从 145° 顺时针运行 250° 至右弯头 35°，
+ *   完整扫过全部马蹄形果蔬内圈槽位（164° -> 270° -> 16°），且全程位于路面正中不穿模；
+ * - 离场段：从右弯头 35° 沿右下斜道中心线平顺驶至 (1240, 585)。
  */
+export const TRACK_IMG_CENTER_X = 697.5;
+export const TRACK_IMG_CENTER_Y = 271.0;
+export const TRACK_IMG_RADIUS = 207.0;
+export const TRACK_IMG_ROAD_WIDTH = 125.0;
+
 export class OmegaRingTrackPath implements ITrackPath {
   readonly entryLength: number;
   readonly ringLength: number;
   readonly exitLength: number;
   readonly totalLength: number;
+  readonly ringStartDeg: number;
+  readonly ringSweepDeg: number;
 
   private readonly cx: number;
   private readonly cy: number;
   private readonly R: number;
   private readonly N: number;
-  private readonly startAngleRad: number;
-  /** 圆环切入角（屏幕坐标下 90° 为正下方，122° 为底左侧入口） */
+  private readonly isOpenArc: boolean;
   private readonly ringEntryAngleRad: number;
 
-  private readonly entryStart: Vec2;
-  private readonly entryEnd: Vec2;
-  private readonly exitStart: Vec2;
-  private readonly exitEnd: Vec2;
+  readonly entryStart: Vec2;
+  readonly entryEnd: Vec2;
+  readonly exitStart: Vec2;
+  readonly exitEnd: Vec2;
+  private readonly entryCtrl: Vec2;
+  private readonly exitCtrl: Vec2;
   private readonly slotContactDists: number[];
 
   constructor(cfg: CircularBoardConfig) {
@@ -66,65 +73,116 @@ export class OmegaRingTrackPath implements ITrackPath {
     this.cy = cfg.centerY;
     this.R = cfg.trackRadius;
     this.N = cfg.tilesPerRing;
-    this.startAngleRad = cfg.startAngleRad;
+    this.isOpenArc =
+      typeof cfg.arcStartDeg === 'number' &&
+      typeof cfg.arcSpanDeg === 'number' &&
+      cfg.arcSpanDeg > 0 &&
+      cfg.arcSpanDeg < 359;
 
-    // 顺时针绕环：屏幕坐标中角度增大 = 顺时针
-    // 入口位于圆环左下 (118°)，顺时针转满 360° 回到 118° 后再微延至右下 (62°) 顺切出引道
-    this.ringEntryAngleRad = (118 * Math.PI) / 180;
-    const entryDirX = Math.cos(this.ringEntryAngleRad);
-    const entryDirY = Math.sin(this.ringEntryAngleRad);
-    this.entryEnd = { x: this.cx + this.R * entryDirX, y: this.cy + this.R * entryDirY };
-    // 左下引道起点（沿切线反向延伸，视觉精准贴合路线.png左翼）
-    this.entryStart = { x: this.entryEnd.x - 165, y: this.entryEnd.y + 82 };
-    this.entryLength = Math.hypot(
-      this.entryEnd.x - this.entryStart.x,
-      this.entryEnd.y - this.entryStart.y
-    );
+    const scale = this.R / TRACK_IMG_RADIUS;
+    const toWorld = (ix: number, iy: number): Vec2 => ({
+      x: this.cx + (ix - TRACK_IMG_CENTER_X) * scale,
+      y: this.cy + (iy - TRACK_IMG_CENTER_Y) * scale,
+    });
 
-    // 完整 360° 环形收集段
-    this.ringLength = 2 * Math.PI * this.R;
+    if (this.isOpenArc) {
+      this.ringStartDeg = 142;
+      // 顺时针 142° -> 180° -> 270° -> 360° -> 398° (= 38°)，跨度 256°
+      this.ringSweepDeg = 256;
+      this.ringEntryAngleRad = (this.ringStartDeg * Math.PI) / 180;
+      const ringExitAngleRad = ((this.ringStartDeg + this.ringSweepDeg) * Math.PI) / 180;
 
-    // 出口从 118° 再顺时针继续收尾？更顺滑的做法：
-    // 实际上入口在 122°，顺时针走 360° 回到 122°，再由右下出口平滑离开会导致多走一段；
-    // 若入口在 115°，顺时针绕 360° 覆盖全部 16 槽位，终点在 115° 紧接向下微弯至候车区，
-    // 满载则从 65° 右下引道（或 360° 满圈后继续切出右翼）驶离！
-    // 为了与路线.png 的 Ω 形状 100% 视觉严丝合缝：
-    // 设入口角 = 122°，顺时针走 360° 收集全环，再平滑走出右翼起点 (62° 的镜像对称位置 -> 仅需把环长设为 300°? 不行会漏底口水果！
-    // 把所有 N 颗水果放在 360° 全环，车从左下引道进入 125° → 顺时针绕 360° 回到 125°（全收集完毕！）→ 若满载沿外切右下引道优雅驶出，若未满载直接平滑向下滑入候车槽！
-    const exitAng = (58 * Math.PI) / 180;
-    this.exitStart = { x: this.cx + this.R * Math.cos(exitAng), y: this.cy + this.R * Math.sin(exitAng) };
-    this.exitEnd = { x: this.exitStart.x + 175, y: this.exitStart.y + 82 };
-    // 为了无缝衔接：让圆环实际走 360° + 从 118° 到 58°? 不，顺时针从 118° -> 270°(顶) -> 360°(右) -> 58°(右下) 是 300°！
-    // 关键洞察：看官方 `路线.png`，圆环正下方开口处是 58°~118°（60° 缺口），水果环在 360° 上！
-    // 让我们走满整整 360°（118° 顺时针回到 118°），然后 exit 段从 118° 平滑弧线向右下方驶出，或者从顶部 270° 切入？
-    // 不！看 `路线.png`：左斜道往上右切入圆环左边（~130°），绕顶部顺时针转到右边（~50°），沿右斜道往右下出去！
-    // 那在 50°~130° 之间车也可以顺时针继续走一圈闭合收集底部水果，满载时在经过 50° 或绕满 360° 后从右斜道离开！
-    // 这里我们让环段为完整 360°（保证 100% 覆盖 360° 全部 N 颗内圈水果，任何一颗都不会永远够不到！），
-    // 离场段从 118° 沿顺时针底部弧过渡至右翼驶出，视觉完全连续无跳变！
-    this.exitLength = 190;
+      this.entryEnd = {
+        x: this.cx + this.R * Math.cos(this.ringEntryAngleRad),
+        y: this.cy + this.R * Math.sin(this.ringEntryAngleRad),
+      };
+      this.exitStart = {
+        x: this.cx + this.R * Math.cos(ringExitAngleRad),
+        y: this.cy + this.R * Math.sin(ringExitAngleRad),
+      };
+
+      // 按官方 `track_omega.png` 左右下斜引道实测中心点映射进/出控制点
+      this.entryStart = toWorld(155, 586);
+      this.entryCtrl = toWorld(520, 428);
+      this.exitCtrl = toWorld(875, 428);
+      this.exitEnd = toWorld(1240, 586);
+
+      this.entryLength = this.approxQuadLen(this.entryStart, this.entryCtrl, this.entryEnd);
+      this.ringLength = (this.ringSweepDeg * Math.PI * this.R) / 180;
+      this.exitLength = this.approxQuadLen(this.exitStart, this.exitCtrl, this.exitEnd);
+    } else {
+      // 闭合全环兼容模式
+      this.ringStartDeg = 118;
+      this.ringSweepDeg = 360;
+      this.ringEntryAngleRad = (118 * Math.PI) / 180;
+      this.entryEnd = {
+        x: this.cx + this.R * Math.cos(this.ringEntryAngleRad),
+        y: this.cy + this.R * Math.sin(this.ringEntryAngleRad),
+      };
+      this.entryStart = toWorld(155, 586);
+      this.entryCtrl = toWorld(500, 430);
+      this.entryLength = this.approxQuadLen(this.entryStart, this.entryCtrl, this.entryEnd);
+      this.ringLength = 2 * Math.PI * this.R;
+      this.exitStart = { ...this.entryEnd };
+      this.exitCtrl = { x: this.cx + 25, y: this.cy + this.R + 48 };
+      this.exitEnd = toWorld(1240, 586);
+      this.exitLength = this.approxQuadLen(this.exitStart, this.exitCtrl, this.exitEnd);
+    }
+
     this.totalLength = this.entryLength + this.ringLength + this.exitLength;
 
-    // 预计算每个内圈角位 slotIndex 的精确命中弧长（顺时针从 ringEntryAngleRad 起算）
+    // 预计算每个内圈槽位的精确命中弧长
     this.slotContactDists = [];
     const twoPi = 2 * Math.PI;
     for (let i = 0; i < this.N; i++) {
-      const slotAngle = this.startAngleRad + (twoPi * i) / this.N;
+      let slotAngle: number;
+      if (this.isOpenArc) {
+        const ratio = this.N > 1 ? i / (this.N - 1) : 0.5;
+        slotAngle = ((cfg.arcStartDeg! + cfg.arcSpanDeg! * ratio) * Math.PI) / 180;
+      } else {
+        slotAngle = cfg.startAngleRad + (twoPi * i) / this.N;
+      }
       const delta = ((slotAngle - this.ringEntryAngleRad) % twoPi + twoPi) % twoPi;
-      // 若恰好在入口角（delta ≈ 0），放到一个小正偏置，保证在 (entryLength, entryLength+ringLength] 内
       const safeDelta = delta < 1e-4 ? twoPi : delta;
       this.slotContactDists.push(this.entryLength + safeDelta * this.R);
     }
+  }
+
+  private approxQuadLen(p0: Vec2, p1: Vec2, p2: Vec2): number {
+    let len = 0;
+    let prev = p0;
+    const steps = 16;
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      const u = 1 - t;
+      const cur = {
+        x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+        y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+      };
+      len += Math.hypot(cur.x - prev.x, cur.y - prev.y);
+      prev = cur;
+    }
+    return len;
+  }
+
+  private sampleQuad(p0: Vec2, p1: Vec2, p2: Vec2, tRaw: number): { pos: Vec2; deg: number } {
+    const t = Math.max(0, Math.min(1, tRaw));
+    const u = 1 - t;
+    const pos = {
+      x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+      y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+    };
+    const dx = 2 * u * (p1.x - p0.x) + 2 * t * (p2.x - p1.x);
+    const dy = 2 * u * (p1.y - p0.y) + 2 * t * (p2.y - p1.y);
+    const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+    return { pos, deg };
   }
 
   sample(dist: number): TrackPose {
     const d = Math.max(0, Math.min(dist, this.totalLength));
     if (d <= this.entryLength) {
       const t = this.entryLength > 0 ? d / this.entryLength : 1;
-      const pos = {
-        x: this.entryStart.x + (this.entryEnd.x - this.entryStart.x) * t,
-        y: this.entryStart.y + (this.entryEnd.y - this.entryStart.y) * t,
-      };
-      const deg = (Math.atan2(this.entryEnd.y - this.entryStart.y, this.entryEnd.x - this.entryStart.x) * 180) / Math.PI;
+      const { pos, deg } = this.sampleQuad(this.entryStart, this.entryCtrl, this.entryEnd, t);
       return { pos, tangentDeg: deg, dir8: angleDegToDir8(deg), phase: 'entry' };
     }
 
@@ -135,26 +193,13 @@ export class OmegaRingTrackPath implements ITrackPath {
         x: this.cx + this.R * Math.cos(ang),
         y: this.cy + this.R * Math.sin(ang),
       };
-      // 顺时针切线角 = ang + 90°
       const tangentRad = ang + Math.PI / 2;
       const deg = (tangentRad * 180) / Math.PI;
       return { pos, tangentDeg: deg, dir8: angleDegToDir8(deg), phase: 'ring' };
     }
 
-    // 离场段：从圆环结束点平滑切向右下方离场
-    const t = Math.min(1, (d - this.entryLength - this.ringLength) / this.exitLength);
-    // 二次贝塞尔平滑从 entryEnd 经圆环底部过渡到 exitEnd
-    const p0 = this.entryEnd;
-    const p1 = { x: this.cx + 25, y: this.cy + this.R + 48 };
-    const p2 = this.exitEnd;
-    const u = 1 - t;
-    const pos = {
-      x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
-      y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
-    };
-    const dx = 2 * u * (p1.x - p0.x) + 2 * t * (p2.x - p1.x);
-    const dy = 2 * u * (p1.y - p0.y) + 2 * t * (p2.y - p1.y);
-    const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+    const t = this.exitLength > 0 ? (d - this.entryLength - this.ringLength) / this.exitLength : 1;
+    const { pos, deg } = this.sampleQuad(this.exitStart, this.exitCtrl, this.exitEnd, t);
     return { pos, tangentDeg: deg, dir8: angleDegToDir8(deg), phase: 'exit' };
   }
 

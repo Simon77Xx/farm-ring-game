@@ -8,7 +8,7 @@ import {
 } from './DispatchSource';
 import { EventBus } from './EventBus';
 import { BrowserHostAdapter, type IGameHostAdapter } from './HostAdapter';
-import { ItemController } from './ItemController';
+import { DIAMOND_PACKAGES, ItemController } from './ItemController';
 import { ParkingSlotModel } from './ParkingSlotModel';
 import { GameStateSerializer, type SerializedGameState } from './Serializer';
 import { DefaultStateEvaluator, type IGameStateEvaluator } from './StateEvaluator';
@@ -23,6 +23,7 @@ import type {
   GameRuntimeSnapshot,
   GameStatus,
   GridDir,
+  ItemSlotState,
   ItemType,
   LevelConfig,
   Vec2,
@@ -39,9 +40,10 @@ export interface LayoutRects {
   parkingSlotsWidth: number;
 }
 
+/** 竖屏 750×1334 五段式黄金坐标布局：上方8圈马蹄环(66..522)、中间7格候车槽(544..616)、下半屏9x10停车场(638..1198)、底3金道具(1214..1320) */
 export const DEFAULT_LAYOUT_RECTS: LayoutRects = {
-  parkingLot: { x: 48, y: 896, w: 654, h: 282 },
-  parkingSlotsY: 822,
+  parkingLot: { x: 38, y: 642, w: 674, h: 552 },
+  parkingSlotsY: 580,
   parkingSlotsLeft: 56,
   parkingSlotsWidth: 638,
 };
@@ -52,13 +54,6 @@ interface CapacityReservation {
   target: 'track' | 'parking';
 }
 
-/**
- * 核心主循环协调器 GameController（纯 TypeScript，零 DOM/Canvas 依赖）：
- * - 统一编排：停车场/队列交接协议 → 轨道弧长推进 → 区间扫描成组收集 → 严格近圈优先补位
- *   → 3 同色合车 → 带 canMakeProgress 的终局快照评估；
- * - 统一时间缩放（Pause / ×1 / ×2 同步作用于逻辑推进、动画与超时计时）；
- * - 完整支持存档/读档与大型 App 宿主接入契约。
- */
 export class GameController {
   readonly bus = new EventBus<EventMap>();
   readonly animLock = new AnimLockGuard();
@@ -86,6 +81,8 @@ export class GameController {
   private usedItems = 0;
   private comboCount = 0;
   private comboDecayTimer = 0;
+  private diamonds = 30;
+  private vipSelecting = false;
   private layoutRects: LayoutRects = DEFAULT_LAYOUT_RECTS;
   private rngSeed = 1337;
 
@@ -97,7 +94,6 @@ export class GameController {
   // ------------------ 生命周期与关卡初始化 ------------------
 
   loadLevel(cfg: LevelConfig, policyOverride?: CapacityPolicy): void {
-    // 切换关卡前先递增代次并取消所有挂起动画锁，防止旧回调污染新局
     this.animLock.cancelAll('Cancelled');
     this.levelGen++;
     this.animLock.setLevelGeneration(this.levelGen);
@@ -119,15 +115,18 @@ export class GameController {
     this.usedItems = 0;
     this.comboCount = 0;
     this.comboDecayTimer = 0;
+    this.vipSelecting = false;
     this.rngSeed = 202600 + cfg.levelId * 97;
 
     this.board = new BoardModel(this.config.board, this.config.initialRings);
     this.track = new OmegaRingTrackPath(this.config.board);
+    // 每次加载新关卡强制重置为 baseParkingSlots (5个)，上关看广告扩出来的格子不再保留！
     this.parkingSlots = new ParkingSlotModel(
       this.config.capacity.baseParkingSlots,
       this.config.capacity.maxParkingSlots
     );
-    this.itemCtrl = new ItemController(this.config.initialItems);
+    // 每次进入新关重置 0/3 与首次免费（转发/广告）资格，保留跨关钻石余额！
+    this.itemCtrl = new ItemController();
 
     const alloc = (color: VehicleColor, size: VehicleSize, dir: GridDir): VehicleId => {
       const id = this.nextVehicleId++;
@@ -160,7 +159,6 @@ export class GameController {
       );
     }
 
-    // 同步初始化每辆待选车的世界坐标
     for (const lotCar of this.dispatchSource.listCars()) {
       const v = this.vehicles.get(lotCar.vehicleId);
       if (v) {
@@ -197,6 +195,9 @@ export class GameController {
   getVehicle(id: VehicleId): VehicleModel | undefined { return this.vehicles.get(id); }
   getAllVehicles(): VehicleModel[] { return Array.from(this.vehicles.values()); }
   getCapacityPolicy(): CapacityPolicy { return this.config.capacity.policy; }
+  getDiamonds(): number { return this.diamonds; }
+  isVipSelecting(): boolean { return this.vipSelecting; }
+  getItemState(type: ItemType): ItemSlotState { return this.itemCtrl.getState(type); }
 
   setCapacityPolicy(policy: CapacityPolicy): void {
     this.config.capacity.policy = policy;
@@ -204,6 +205,10 @@ export class GameController {
 
   setSpeedScale(scale: number): void {
     this.speedScale = Math.max(0.5, Math.min(3, scale));
+  }
+
+  setVipSelecting(selecting: boolean): void {
+    this.vipSelecting = selecting;
   }
 
   setPaused(paused: boolean, reason: 'user' | 'background' = 'user'): void {
@@ -216,15 +221,189 @@ export class GameController {
   }
 
   getParkingSlotWorldPos(slotIndex: number): Vec2 {
-    const count = Math.max(1, this.parkingSlots.slotCount);
-    const cellW = this.layoutRects.parkingSlotsWidth / count;
+    const maxN = Math.max(1, this.parkingSlots.maxSlots);
+    const cellW = this.layoutRects.parkingSlotsWidth / maxN;
     return {
       x: this.layoutRects.parkingSlotsLeft + (slotIndex + 0.5) * cellW,
       y: this.layoutRects.parkingSlotsY,
     };
   }
 
-  // ------------------ 统一容量仲裁与预约协议（预约与交接协议） ------------------
+  // ------------------ 临时扩位、转发/广告解锁与钻石商店 ------------------
+
+  /** 模拟看广告解锁当前关额外候车槽（仅本关有效，切关恢复为 5 个） */
+  unlockExtraParkingSlotByAd(): boolean {
+    const ok = this.parkingSlots.expandSlot();
+    if (!ok) return false;
+    this.bus.publish('slotExpanded', {
+      newSlotCount: this.parkingSlots.slotCount,
+      maxSlots: this.parkingSlots.maxSlots,
+    });
+    if (this.status === 'Lost') {
+      this.status = 'Running';
+      this.bus.publish('gameStatusChanged', { status: 'Running', reason: 'slot_expanded' });
+    }
+    return true;
+  }
+
+  /** 模拟充值购买钻石包 */
+  purchaseDiamondPackage(packageId: string): { ok: boolean; added: number; diamonds: number } {
+    const pkg = DIAMOND_PACKAGES.find((p) => p.id === packageId);
+    if (!pkg) return { ok: false, added: 0, diamonds: this.diamonds };
+    this.diamonds += pkg.diamonds;
+    this.bus.publish('diamondsChanged', {
+      diamonds: this.diamonds,
+      delta: pkg.diamonds,
+      reason: `recharge_${pkg.id}`,
+    });
+    return { ok: true, added: pkg.diamonds, diamonds: this.diamonds };
+  }
+
+  /** 直接增加钻石（测试/奖励用） */
+  addDiamonds(delta: number, reason = 'reward'): void {
+    this.diamonds = Math.max(0, this.diamonds + delta);
+    this.bus.publish('diamondsChanged', { diamonds: this.diamonds, delta, reason });
+  }
+
+  /** 通过本关首次免费方式（刷新=转发，消除/排序=看广告）解锁 1 次道具 */
+  unlockItemFreeOnce(type: ItemType): { ok: boolean; detail: string } {
+    return this.itemCtrl.grantFreeUnlock(type);
+  }
+
+  /** 花费钻石购买 1 次道具 */
+  buyItemWithDiamonds(
+    type: ItemType
+  ): { ok: boolean; detail: string; needTopUp?: boolean } {
+    const res = this.itemCtrl.buyChargeWithDiamonds(type, this.diamonds);
+    if (!res.ok) {
+      return { ok: false, detail: res.detail, needTopUp: res.needTopUp };
+    }
+    this.diamonds -= res.cost;
+    this.bus.publish('diamondsChanged', {
+      diamonds: this.diamonds,
+      delta: -res.cost,
+      reason: `buy_${type}`,
+    });
+    return { ok: true, detail: res.detail };
+  }
+
+  /** 触发使用已拥有的道具（Refresh / Sort 直接生效；VipRemove 进入点选或直接消除指定 vehicleId） */
+  executeItem(
+    type: ItemType,
+    vipTargetVehicleId?: VehicleId
+  ): { ok: boolean; detail: string; needUnlock?: 'free' | 'diamond'; needTarget?: boolean } {
+    if (this.status !== 'Running' && this.status !== 'Lost') {
+      return { ok: false, detail: '当前状态不可使用道具' };
+    }
+    const st = this.itemCtrl.getState(type);
+    if (st.usedInLevel >= st.maxPerLevel) {
+      return { ok: false, detail: `本关「${st.displayName}」已达 ${st.maxPerLevel}/${st.maxPerLevel} 上限` };
+    }
+    if (st.charges <= 0) {
+      return {
+        ok: false,
+        detail: st.freeUnlockedInLevel ? '请使用钻石解锁次数' : '首次可免费解锁 1 次',
+        needUnlock: st.freeUnlockedInLevel ? 'diamond' : 'free',
+      };
+    }
+
+    if (type === 'VipRemove' && vipTargetVehicleId === undefined) {
+      this.vipSelecting = !this.vipSelecting;
+      return {
+        ok: true,
+        needTarget: true,
+        detail: this.vipSelecting ? '请点击停车场内任意 1 辆车进行 VIP 直消' : '已取消 VIP 选车',
+      };
+    }
+
+    const wasLost = this.status === 'Lost';
+    const res = this.itemCtrl.consumeAndExecute(
+      type,
+      {
+        refreshParkingColors: () => this.performRefreshColors(),
+        eliminateVipVehicle: (vid) => this.performVipEliminate(vid),
+        sortBoardFruits: () => this.performSortFruits(),
+      },
+      vipTargetVehicleId
+    );
+
+    if (res.ok) {
+      this.usedItems++;
+      this.vipSelecting = false;
+      if (wasLost) {
+        this.status = 'Running';
+        this.bus.publish('gameStatusChanged', { status: 'Running', reason: 'revived_by_item' });
+      }
+      this.bus.publish('itemUsed', { type, detail: res.detail });
+      this.tryAutoDispatchParkedVehicles();
+      this.evaluateTerminalState();
+    }
+    return res;
+  }
+
+  private performRefreshColors(): boolean {
+    const innerColors = this.board.innerRingIdleColors();
+    const changed = this.dispatchSource.shuffleSameSizeColors(() => this.nextRng(), innerColors);
+    if (changed.size === 0) return false;
+    for (const [vid, col] of changed.entries()) {
+      const v = this.vehicles.get(vid);
+      if (v) v.color = col;
+    }
+    return true;
+  }
+
+  private performVipEliminate(vehicleId: VehicleId): boolean {
+    const car = this.dispatchSource.getCar(vehicleId);
+    const v = this.vehicles.get(vehicleId);
+    if (!car || !v || v.state !== 'InDispatch' || car.reservedExiting) return false;
+
+    // 取消任何进行中的补位锁，保证与果蔬提取同一同步帧完成
+    this.animLock.cancelAll('Cancelled');
+
+    const okRemove = this.dispatchSource.forceRemoveCar(vehicleId);
+    if (!okRemove) return false;
+
+    const extracted = this.board.extractMatchingFruitsAnywhere(v.color, v.remaining);
+    const fromPos = { ...v.worldPos };
+    v.remaining = Math.max(0, v.remaining - extracted.length);
+    v.state = 'Exited';
+
+    this.bus.publish('vipVehicleEliminated', {
+      vehicleId,
+      color: v.color,
+      fromPos,
+      extractedTiles: extracted.map((t) => ({ color: t.color, fromPos: { ...t.logicalPos } })),
+    });
+
+    this.tryTriggerRefill();
+    return true;
+  }
+
+  private performSortFruits(): number {
+    this.animLock.cancelAll('Cancelled');
+    // 优先集结：候车槽中等待出发的车辆颜色 > 停车场外围无阻挡车辆颜色
+    const prio: FruitColor[] = [];
+    for (const vid of this.parkingSlots.getSlotsReadonly()) {
+      if (vid === null) continue;
+      const v = this.vehicles.get(vid);
+      if (v && v.state === 'Parked' && !prio.includes(v.color)) {
+        prio.push(v.color);
+      }
+    }
+    for (const car of this.dispatchSource.listCars()) {
+      if (car.reservedExiting) continue;
+      const chk = this.dispatchSource.checkClearPath(car.vehicleId, this.layoutRects.parkingLot);
+      if (chk.ok && !prio.includes(car.color)) {
+        prio.push(car.color);
+      }
+    }
+
+    const movedCount = this.board.sortFruitsForPriority(prio);
+    this.bus.publish('boardSorted', { movedCount });
+    return movedCount;
+  }
+
+  // ------------------ 统一容量仲裁与预约协议 ------------------
 
   private countOnTrackActive(): number {
     let n = 0;
@@ -253,7 +432,8 @@ export class GameController {
   canReserveCapacity(target: 'track' | 'parking', fromParking = false): boolean {
     const cfg = this.config.capacity;
     const onTrack = this.countOnTrackActive() + this.countReservations('track');
-    const parked = this.parkingSlots.occupiedCount() + this.countEnteringParking() + this.countReservations('parking');
+    const parked =
+      this.parkingSlots.occupiedCount() + this.countEnteringParking() + this.countReservations('parking');
 
     if (cfg.policy === 'Separate') {
       if (target === 'track') {
@@ -262,10 +442,8 @@ export class GameController {
       return parked < this.parkingSlots.slotCount;
     }
 
-    // SharedTotal 模式：在轨 + 候车共享当前可用总额度（基准上限随扩位递增）
     const sharedLimit = this.parkingSlots.slotCount;
     if (fromParking && target === 'track') {
-      // 从候车槽释放 1 槽再入轨道，总占用不变，仅校验不超硬轨道上限
       return onTrack < cfg.maxOnTrackVehicles;
     }
     if (target === 'parking' && parked >= this.parkingSlots.slotCount) return false;
@@ -284,15 +462,17 @@ export class GameController {
     if (resId !== undefined) this.reservations.delete(resId);
   }
 
-  /**
-   * 玩家点击停车场内车辆（一体化规则：检查通路 → 颜色智能分流 → 预留名额 → 预约出库 → 车尾清场交接）
-   */
   clickDispatchVehicle(vehicleId: VehicleId): { ok: boolean; reason: string; directToTrack?: boolean } {
     if (this.status !== 'Running') return { ok: false, reason: 'game_not_running' };
     const v = this.vehicles.get(vehicleId);
     if (!v || v.state !== 'InDispatch') return { ok: false, reason: 'invalid_vehicle' };
 
-    // 1. 直线射线阻挡检测
+    // 若正处于 VIP 消除选车模式：无视阻挡直接消除！
+    if (this.vipSelecting) {
+      const vipRes = this.executeItem('VipRemove', vehicleId);
+      return { ok: vipRes.ok, reason: vipRes.ok ? 'vip_eliminated' : vipRes.detail };
+    }
+
     const check = this.dispatchSource.checkClearPath(vehicleId, this.layoutRects.parkingLot);
     if (!check.ok) {
       this.bus.publish('vehicleBlocked', {
@@ -303,17 +483,14 @@ export class GameController {
       return { ok: false, reason: 'blocked_by_other_car' };
     }
 
-    // 2. 颜色智能分流：同色匹配当前最内圈 -> 直接进入轨道收集；否则 -> 直接驶入候车槽暂存
     const directToTrack = this.board.hasInnerRingColor(v.color, true);
     const target: 'track' | 'parking' = directToTrack ? 'track' : 'parking';
 
-    // 3. 预留名额（统一按 CapacityPolicy 仲裁）
     const resId = this.createReservation(vehicleId, target);
     if (resId === null) {
       return { ok: false, reason: directToTrack ? 'track_capacity_full' : 'parking_slots_full' };
     }
 
-    // 4. 预约出库（此时车辆在停车场网格仍占格，直到车尾清场才释放，防止冲突预约）
     if (!this.dispatchSource.reserveExit(vehicleId)) {
       this.releaseReservation(resId);
       return { ok: false, reason: 'already_reserved' };
@@ -333,10 +510,13 @@ export class GameController {
       fromPos: { ...v.transitionFrom },
       toPos: { ...v.transitionTo },
     });
-    return { ok: true, reason: directToTrack ? 'dispatched_to_track' : 'dispatched_to_parking', directToTrack };
+    return {
+      ok: true,
+      reason: directToTrack ? 'dispatched_to_track' : 'dispatched_to_parking',
+      directToTrack,
+    };
   }
 
-  /** 异常路径回滚：在车尾清场前撤销出库预约、归还网格占格并释放预留名额 */
   rollbackExitReservation(vehicleId: VehicleId): boolean {
     const v = this.vehicles.get(vehicleId);
     if (!v || v.state !== 'ExitingDispatch') return false;
@@ -351,7 +531,6 @@ export class GameController {
     return true;
   }
 
-  /** 玩家点击候车槽中的车辆，令其二次发车上轨收集 */
   clickParkedVehicle(vehicleId: VehicleId): { ok: boolean; reason: string } {
     if (this.status !== 'Running') return { ok: false, reason: 'game_not_running' };
     const v = this.vehicles.get(vehicleId);
@@ -364,9 +543,41 @@ export class GameController {
     return { ok: true, reason: 'redispatched_from_parking' };
   }
 
-  /** 统一发车上轨入口：按当前轨道队列重新分配全局 routeProgress（全局坐标系单调排序） */
+  /**
+   * 候车槽同色车自动上轨（同时仍兼容玩家手动点击）：
+   * 当最内圈露出 Idle 的同色果蔬、且轨道名额允许、且当前轨道未有同色车正在收集时（避免抢同一两颗空跑），
+   * 自动派出候车槽里的匹配车辆上轨收水果！
+   */
+  private tryAutoDispatchParkedVehicles(): void {
+    if (this.status !== 'Running') return;
+    if (!this.canReserveCapacity('track', true)) return;
+
+    const slots = this.parkingSlots.getSlotsReadonly();
+    for (const vid of slots) {
+      if (vid === null) continue;
+      if (!this.canReserveCapacity('track', true)) break;
+      const v = this.vehicles.get(vid);
+      if (!v || v.state !== 'Parked') continue;
+
+      const innerAvail = this.board.countInnerRingColor(v.color);
+      if (innerAvail <= 0) continue;
+
+      // 计算当前轨道上同色车辆剩余可吸收总容量，若已能吃光现存内圈同色水果就不重复跟发
+      let trackSameColorCap = 0;
+      for (const tv of this.vehicles.values()) {
+        if ((tv.state === 'OnTrack' || tv.state === 'ExitingDispatch') && tv.color === v.color) {
+          trackSameColorCap += tv.remaining;
+        }
+      }
+      if (trackSameColorCap >= innerAvail && this.countOnTrackActive() > 0) {
+        continue;
+      }
+
+      this.clickParkedVehicle(v.id);
+    }
+  }
+
   private launchVehicleOntoTrack(v: VehicleModel): void {
-    // 若起点已有刚出发的车辆，稍微拉开发车初始弧长避免视觉叠车
     let startDist = 0;
     let minExistingDist = Infinity;
     for (const other of this.vehicles.values()) {
@@ -381,8 +592,8 @@ export class GameController {
     v.state = 'OnTrack';
     v.trackDist = startDist;
     v.prevTrackDist = startDist;
-    // 新入轨车辆位于当前轨道队尾：赋予比现有所有在轨车都小的全局进度（或随推进递增，按距离起点排序）
-    // 约定：routeProgress 越大表示越靠前！
+    v.stalledLoops = 0;
+    v.collectedThisLoop = 0;
     let minProgress = this.nextRouteProgress;
     for (const other of this.vehicles.values()) {
       if (other.id !== v.id && other.state === 'OnTrack') {
@@ -393,67 +604,6 @@ export class GameController {
     const pose = this.track.sample(Math.max(0, v.trackDist));
     v.worldPos = pose.pos;
     v.dir8 = pose.dir8;
-  }
-
-  // ------------------ 道具系统 ------------------
-
-  useItem(type: ItemType): { ok: boolean; detail: string } {
-    if (this.status !== 'Running' && this.status !== 'Lost') {
-      return { ok: false, detail: '当前状态不可使用道具' };
-    }
-    // 若刚进入失败态且玩家使用道具续命，允许恢复 Running
-    const wasLost = this.status === 'Lost';
-    const res = this.itemCtrl.useItem(type, {
-      expandParkingSlot: () => this.parkingSlots.expandSlot(),
-      shuffleDispatchColors: () => {
-        const innerColors = this.board.innerRingIdleColors();
-        const changed = this.dispatchSource.shuffleColors(() => this.nextRng(), innerColors);
-        if (changed.size === 0) return false;
-        for (const [vid, col] of changed.entries()) {
-          const v = this.vehicles.get(vid);
-          if (v) v.color = col;
-        }
-        return true;
-      },
-      spawnRainbowCarOnTrack: () => {
-        if (!this.canReserveCapacity('track')) return null;
-        const id = this.nextVehicleId++;
-        const cap = this.config.vehicleSpecs.M.capacity;
-        const rainbowCar: VehicleModel = {
-          id,
-          color: 'rainbow',
-          size: 'M',
-          state: 'OnTrack',
-          capacity: cap,
-          remaining: cap,
-          trackDist: 0,
-          prevTrackDist: 0,
-          routeProgress: 0,
-          goToParkingAfterTrack: false,
-          loadedFruits: [],
-          dir8: 'UR',
-          worldPos: this.track.sample(0).pos,
-        };
-        this.vehicles.set(id, rainbowCar);
-        this.launchVehicleOntoTrack(rainbowCar);
-        return id;
-      },
-      getInnerRingColors: () => this.board.innerRingIdleColors(),
-    });
-
-    if (res.ok) {
-      this.usedItems++;
-      if (wasLost) {
-        this.status = 'Running';
-        this.bus.publish('gameStatusChanged', { status: 'Running', reason: 'revived_by_item' });
-      }
-      this.bus.publish('itemUsed', {
-        type,
-        detail: res.detail,
-        spawnVehicleId: res.spawnVehicleId,
-      });
-    }
-    return { ok: res.ok, detail: res.detail };
   }
 
   // ------------------ 动画回调与取消 ------------------
@@ -468,8 +618,8 @@ export class GameController {
       reason: res.reason,
       unlockedTileIds: res.unlockedTileIds,
     });
-    // 补位完成后可能新露出可补外圈或触发终局评估
     this.tryTriggerRefill();
+    this.tryAutoDispatchParkedVehicles();
     this.evaluateTerminalState();
   }
 
@@ -483,6 +633,7 @@ export class GameController {
       reason: res.reason,
       unlockedTileIds: res.unlockedTileIds,
     });
+    this.tryAutoDispatchParkedVehicles();
   }
 
   cancelAllAnimations(): void {
@@ -514,10 +665,10 @@ export class GameController {
     // 1. 推进停车场出库、入候车槽、满载离场过渡车辆
     this.stepTransitions(dt);
 
-    // 2. 推进在轨车辆（按全局 routeProgress 降序 + 保持安全车距）
+    // 2. 推进在轨车辆
     this.stepOnTrackVehicles(dt);
 
-    // 3. 弧长区间扫描成组收集（防掉帧与倍速漏收）
+    // 3. 弧长区间扫描成组收集
     const collectedAny = this.stepIntervalCollect();
 
     // 4. 严格近圈优先补位
@@ -525,30 +676,29 @@ export class GameController {
       this.tryTriggerRefill();
     }
 
-    // 5. 动画屏障超时兜底（统一使用倍速缩放后的 dt）
+    // 5. 超时兜底解锁
     const expired = this.animLock.collectExpiredTokens(dt);
     for (const tok of expired) {
       this.forceCloseAnimGroup(tok, 'TimedOut');
     }
 
-    // 6. 检查候车区 3 辆同色自动合成
-    this.tryMergeThreeSameColor();
+    // 6. 候车槽同色车辆自动上轨（最内圈补出同色时自动发车，也兼容玩家手动点）
+    this.tryAutoDispatchParkedVehicles();
 
-    // 7. 带可推进性判定的终局快照评估
+    // 7. 终局快照评估
     this.evaluateTerminalState();
   }
 
   private stepTransitions(dt: number): void {
     for (const v of this.vehicles.values()) {
       if (v.state === 'ExitingDispatch') {
-        v.transitionProgress = Math.min(1, (v.transitionProgress ?? 0) + dt / 0.22);
+        v.transitionProgress = Math.min(1, (v.transitionProgress ?? 0) + dt / 0.2);
         const from = v.transitionFrom!;
         const to = v.transitionTo!;
         const t = v.transitionProgress;
         v.worldPos = { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
 
         if (t >= 1) {
-          // 车尾清场：正式释放停车场网格占格并完成交接！
           const res = v.reservationId !== undefined ? this.reservations.get(v.reservationId) : undefined;
           const target = res?.target ?? 'track';
           this.dispatchSource.commitTailCleared(v.id);
@@ -562,10 +712,10 @@ export class GameController {
           }
         }
       } else if (v.state === 'EnteringParking') {
-        v.transitionProgress = Math.min(1, (v.transitionProgress ?? 0) + dt / 0.24);
+        v.transitionProgress = Math.min(1, (v.transitionProgress ?? 0) + dt / 0.22);
         const from = v.transitionFrom!;
         const to = v.transitionTo!;
-        const t = 1 - Math.pow(1 - v.transitionProgress, 3); // EaseOutCubic
+        const t = 1 - Math.pow(1 - v.transitionProgress, 3);
         v.worldPos = { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
         v.dir8 = 'U';
         if (v.transitionProgress >= 1) {
@@ -595,7 +745,6 @@ export class GameController {
   private startEnteringParking(v: VehicleModel): void {
     const slotIdx = this.parkingSlots.occupyEmpty(v.id);
     if (slotIdx < 0) {
-      // 极端容错：若槽位无空，直接退场避免卡死
       v.state = 'Exited';
       return;
     }
@@ -618,7 +767,6 @@ export class GameController {
     for (const v of onTrack) {
       v.prevTrackDist = v.trackDist;
       let nextDist = v.trackDist + stepDist;
-      // 保持与前车的安全间距，降低重叠风险
       if (frontDist !== Infinity && nextDist > frontDist - this.config.minVehicleGap) {
         nextDist = Math.max(v.trackDist, frontDist - this.config.minVehicleGap);
       }
@@ -632,21 +780,26 @@ export class GameController {
       v.dir8 = pose.dir8;
       this.bus.publish('vehicleMoved', { vehicleId: v.id, pose });
 
-      // 绕完完整一圈仍未装满的车辆流转
       if (v.trackDist >= ringEnd) {
-        if (v.remaining <= 0 || !v.goToParkingAfterTrack || this.parkingSlots.isFull()) {
+        if (v.remaining <= 0 || !v.goToParkingAfterTrack) {
           v.state = 'ExitingFull';
-        } else {
+        } else if (!this.parkingSlots.isFull()) {
           this.startEnteringParking(v);
+        } else {
+          // 候车槽此时已满：绝不销毁未满载车辆，保留其运力继续在圆拱上兜底巡航等待！
+          const hadGain = (v.collectedThisLoop ?? 0) > 0;
+          v.stalledLoops = hadGain ? 0 : (v.stalledLoops ?? 0) + 1;
+          v.collectedThisLoop = 0;
+          v.trackDist = this.track.entryLength;
+          v.prevTrackDist = this.track.entryLength;
+          const loopPose = this.track.sample(v.trackDist);
+          v.worldPos = loopPose.pos;
+          v.dir8 = loopPose.dir8;
         }
       }
     }
   }
 
-  /**
-   * 弧长区间接触扫描 + 跨模型成组校验提交（防掉帧与倍速漏收）：
-   * 按全局 routeProgress 降序遍历在轨车辆，枚举本帧跨越的全部最内圈水果接触点并按命中时刻排序。
-   */
   private stepIntervalCollect(): boolean {
     const onTrack = Array.from(this.vehicles.values())
       .filter((v) => v.state === 'OnTrack' && v.remaining > 0)
@@ -660,12 +813,13 @@ export class GameController {
         if (v.remaining <= 0) break;
         const tile = this.board.getTileAt(0, hit.slotIndex);
         if (!tile || tile.state !== 'Idle') continue;
-        if (v.color !== 'rainbow' && tile.color !== v.color) continue;
+        if (tile.color !== v.color) continue;
 
-        // 成组校验通过，同一同步边界内完成删块与扣容量
         const removed = this.board.removeTile(tile.id);
         if (!removed) continue;
         v.remaining -= 1;
+        v.collectedThisLoop = (v.collectedThisLoop ?? 0) + 1;
+        v.stalledLoops = 0;
         v.loadedFruits.push(removed.color);
         this.comboCount += 1;
         this.comboDecayTimer = 2.2;
@@ -682,7 +836,6 @@ export class GameController {
         });
 
         if (v.remaining <= 0) {
-          // 装满立即进入离场引道炫酷驶出！
           v.state = 'ExitingFull';
           v.trackDist = Math.max(v.trackDist, this.track.entryLength + this.track.ringLength);
           break;
@@ -709,55 +862,7 @@ export class GameController {
     });
   }
 
-  private tryMergeThreeSameColor(): void {
-    const candidate = this.parkingSlots.findThreeSameColor(this.vehicles);
-    if (!candidate) return;
-    if (!this.canReserveCapacity('track', true)) return;
-
-    let totalRemain = 0;
-    const loaded: FruitColor[] = [];
-    for (const vid of candidate.vehicleIds) {
-      const oldV = this.vehicles.get(vid);
-      if (oldV) {
-        totalRemain += oldV.remaining;
-        loaded.push(...oldV.loadedFruits);
-        oldV.state = 'Exited';
-      }
-      this.parkingSlots.release(vid);
-    }
-
-    const newCap = Math.min(12, Math.max(this.config.vehicleSpecs.L.capacity, totalRemain));
-    const mergedId = this.nextVehicleId++;
-    const merged: VehicleModel = {
-      id: mergedId,
-      color: candidate.color,
-      size: 'L',
-      state: 'OnTrack',
-      capacity: newCap,
-      remaining: Math.min(newCap, Math.max(1, totalRemain)),
-      trackDist: 0,
-      prevTrackDist: 0,
-      routeProgress: 0,
-      goToParkingAfterTrack: true,
-      loadedFruits: loaded.slice(0, 6),
-      dir8: 'UR',
-      worldPos: this.getParkingSlotWorldPos(candidate.slotIndices[1]),
-    };
-    this.vehicles.set(mergedId, merged);
-    this.launchVehicleOntoTrack(merged);
-
-    this.bus.publish('vehiclesMerged', {
-      mergedVehicleId: mergedId,
-      consumedIds: candidate.vehicleIds,
-      color: candidate.color,
-      newSize: 'L',
-      newCapacity: merged.capacity,
-      newRemaining: merged.remaining,
-      slotIndices: candidate.slotIndices,
-    });
-  }
-
-  // ------------------ 显式可推进性快照与终局评估（可推进性精确评估） ------------------
+  // ------------------ 显式可推进性快照与终局评估 ------------------
 
   buildSnapshot(): GameRuntimeSnapshot {
     const innerColors = this.board.innerRingIdleColors();
@@ -770,7 +875,14 @@ export class GameController {
       if (vid === null) continue;
       const v = this.vehicles.get(vid);
       if (v && v.state === 'Parked') {
-        parkedVehicles.push({ id: v.id, color: v.color, remaining: v.remaining, slot: i });
+        parkedVehicles.push({
+          id: v.id,
+          color: v.color,
+          remaining: v.remaining,
+          capacity: v.capacity,
+          size: v.size,
+          slot: i,
+        });
       }
     }
 
@@ -778,21 +890,25 @@ export class GameController {
     const transitionActive = Array.from(this.vehicles.values()).some(
       (v) => v.state === 'ExitingDispatch' || v.state === 'EnteringParking' || v.state === 'ExitingFull'
     );
-    const hasMergeCandidate = this.parkingSlots.findThreeSameColor(this.vehicles) !== null;
+    const activeTrackUseful = Array.from(this.vehicles.values()).some(
+      (v) =>
+        v.state === 'OnTrack' &&
+        v.remaining > 0 &&
+        (!this.parkingSlots.isFull() ||
+          (v.stalledLoops ?? 0) === 0 ||
+          this.board.hasInnerRingColor(v.color, true))
+    );
 
-    // 显式计算可推进性：
-    // 1. 候车槽里只要有车颜色匹配最内圈且轨道允许进车 -> 可点击二次发车推进！
     const parkedCanMatch =
       this.canReserveCapacity('track', true) &&
-      parkedVehicles.some((pv) => pv.color === 'rainbow' || innerSet.has(pv.color));
+      parkedVehicles.some((pv) => innerSet.has(pv.color));
 
-    // 2. 停车场里只要有无阻挡车辆且（匹配内圈能上轨 || 候车槽还有空位可挪出腾路）-> 可推进！
     let dispatchCanAdvance = false;
     for (const car of this.dispatchSource.listCars()) {
       if (car.reservedExiting) continue;
       const chk = this.dispatchSource.checkClearPath(car.vehicleId, this.layoutRects.parkingLot);
       if (!chk.ok) continue;
-      const matchInner = car.color === 'rainbow' || innerSet.has(car.color);
+      const matchInner = innerSet.has(car.color);
       if (matchInner && this.canReserveCapacity('track')) {
         dispatchCanAdvance = true;
         break;
@@ -804,7 +920,7 @@ export class GameController {
     }
 
     const canMakeProgress =
-      transitionActive || hasMergeCandidate || parkedCanMatch || dispatchCanAdvance;
+      transitionActive || activeTrackUseful || parkedCanMatch || dispatchCanAdvance;
 
     return {
       levelId: this.config.levelId,
@@ -812,6 +928,7 @@ export class GameController {
       status: this.status,
       remainingTiles: this.board.remainingCount(),
       totalInitialTiles: this.board.totalInitialTiles,
+      remainingParkingCars: this.dispatchSource.listCars().length,
       innerRingColors: innerColors,
       parkedVehicles,
       parkingSlotCount: this.parkingSlots.slotCount,
@@ -819,11 +936,12 @@ export class GameController {
       onTrackCount,
       maxOnTrack: this.config.capacity.maxOnTrackVehicles,
       dispatchableCount: this.dispatchSource.countDispatchable(),
-      hasMergeCandidate,
       hasPendingAnimation: this.animLock.hasPending() || transitionActive,
       canMakeProgress,
       speedScale: this.speedScale,
-      items: this.itemCtrl.getInventory(),
+      diamonds: this.diamonds,
+      vipSelecting: this.vipSelecting,
+      itemStates: this.itemCtrl.getAllStates(),
       comboCount: this.comboCount,
     };
   }
@@ -845,10 +963,9 @@ export class GameController {
     }
   }
 
-  // ------------------ 存档与读档（状态持久化） ------------------
+  // ------------------ 存档与读档 ------------------
 
   exportSave(): SerializedGameState {
-    // 存档时强制归拢瞬态动画锁，确保恢复后状态严格稳定一致
     const vehiclesSnap = Array.from(this.vehicles.values()).map((v) => ({
       ...v,
       loadedFruits: v.loadedFruits.slice(),
@@ -858,7 +975,7 @@ export class GameController {
     }));
 
     return {
-      version: 1,
+      version: 2,
       savedAt: Date.now(),
       levelId: this.config.levelId,
       policy: this.config.capacity.policy,
@@ -866,13 +983,14 @@ export class GameController {
       elapsedSec: this.elapsedSec,
       usedItems: this.usedItems,
       comboCount: this.comboCount,
+      diamonds: this.diamonds,
       nextVehicleId: this.nextVehicleId,
       nextRouteProgress: this.nextRouteProgress,
       rings: this.board.serializeRings(),
       vehicles: vehiclesSnap,
       parkingSlots: this.parkingSlots.serialize().slots,
       dispatchData: this.dispatchSource.serialize(),
-      inventory: this.itemCtrl.getInventory(),
+      itemStates: this.itemCtrl.getAllStates(),
       status: this.status === 'Paused' ? 'Running' : this.status,
     };
   }
@@ -890,7 +1008,8 @@ export class GameController {
     this.board.reset(state.rings);
     this.parkingSlots.restore(state.parkingSlots);
     this.dispatchSource.restore(state.dispatchData);
-    this.itemCtrl.setInventory(state.inventory);
+    this.itemCtrl.setStates(state.itemStates);
+    this.diamonds = state.diamonds;
 
     this.vehicles.clear();
     for (const v of state.vehicles) {
@@ -898,6 +1017,8 @@ export class GameController {
         ...v,
         loadedFruits: v.loadedFruits.slice(),
         worldPos: { ...v.worldPos },
+        transitionFrom: v.transitionFrom ? { ...v.transitionFrom } : undefined,
+        transitionTo: v.transitionTo ? { ...v.transitionTo } : undefined,
       });
     }
     this.nextVehicleId = state.nextVehicleId;
@@ -908,7 +1029,10 @@ export class GameController {
     this.comboCount = state.comboCount;
     this.status = state.status;
 
-    this.bus.publish('stateRestored', { levelId: this.config.levelId, levelGen: this.levelGen });
+    this.bus.publish('stateRestored', {
+      levelId: this.config.levelId,
+      levelGen: this.levelGen,
+    });
     return true;
   }
 
@@ -921,11 +1045,7 @@ export class GameController {
   }
 
   private nextRng(): number {
-    // 确定性 Mulberry32 伪随机，便于回归测试
-    this.rngSeed |= 0;
-    this.rngSeed = (this.rngSeed + 0x6d2b79f5) | 0;
-    let t = Math.imul(this.rngSeed ^ (this.rngSeed >>> 15), 1 | this.rngSeed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    this.rngSeed = (this.rngSeed * 1664525 + 1013904223) >>> 0;
+    return this.rngSeed / 4294967296;
   }
 }
