@@ -14,7 +14,9 @@ const params = new URLSearchParams(window.location.search);
 if (params.get('capture') === '1') {
   document.body.classList.add('capture-mode');
 }
-const initLv = Math.max(1, Number(params.get('level') ?? '1') || 1);
+const modeParam = params.get('mode');
+const defaultLv = modeParam === 'rect' ? 101 : 1;
+const initLv = Math.max(1, Number(params.get('level') ?? String(defaultLv)) || defaultLv);
 
 app.mount(initLv).catch((err) => {
   console.error('Game mount failed:', err);

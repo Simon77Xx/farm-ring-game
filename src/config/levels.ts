@@ -4,6 +4,8 @@ import type {
   GridDir,
   LevelConfig,
   ParkingGridCarConfig,
+  RectBoardConfig,
+  RectLaneConfig,
   VehicleSize,
   VehicleSpecConfig,
 } from '../core/types';
@@ -45,7 +47,7 @@ function generatePeelableParkingCars(
 ): ParkingGridCarConfig[] {
   const dirs: GridDir[] = ['U', 'D', 'L', 'R'];
 
-  for (let attempt = 0; attempt < 240; attempt++) {
+  for (let attempt = 0; attempt < 260; attempt++) {
     const rng = makeRng(baseSeed + attempt * 7919);
     const grid: (number | null)[][] = Array.from({ length: rows }, () => Array(cols).fill(null));
     const placedCars: Array<{ size: VehicleSize; dir: GridDir; row: number; col: number }> = [];
@@ -142,7 +144,7 @@ function generatePeelableParkingCars(
       }
       if (free) firstWaveFree++;
     }
-    if (firstWaveFree < Math.min(10, Math.floor(placedCars.length * 0.25))) continue;
+    if (firstWaveFree < Math.min(8, Math.floor(placedCars.length * 0.25))) continue;
 
     const sortedBySize = placedCars
       .map((pc, idx) => ({ ...pc, origIdx: idx }))
@@ -165,52 +167,12 @@ function generatePeelableParkingCars(
   throw new Error('Failed to generate peelable parking grid');
 }
 
-function buildExactFruitsFromCars(
-  board: CircularBoardConfig,
+function getFreeCarColors(
   cars: ParkingGridCarConfig[],
   specs: VehicleSpecConfig,
-  seed: number,
   gridRows: number,
   gridCols: number
-): (FruitColor | null)[][] {
-  const rng = makeRng(seed + 4242);
-  const ringCount = board.ringRadii.length;
-  const tilesPerRing = board.tilesPerRing;
-  const totalSlots = ringCount * tilesPerRing;
-
-  const bag: FruitColor[] = [];
-  let sumCap = 0;
-  for (const car of cars) {
-    const cap = specs[car.size].capacity;
-    sumCap += cap;
-    for (let k = 0; k < cap; k++) bag.push(car.color);
-  }
-  if (sumCap !== totalSlots) {
-    throw new Error(`Exact 1:1 capacity mismatch: cars cap=${sumCap} != board slots=${totalSlots}`);
-  }
-
-  const byColor = new Map<FruitColor, FruitColor[]>();
-  for (const c of bag) {
-    if (!byColor.has(c)) byColor.set(c, []);
-    byColor.get(c)!.push(c);
-  }
-  const chunks: FruitColor[][] = [];
-  for (const arr of byColor.values()) {
-    for (let i = 0; i < arr.length; i += 2) {
-      chunks.push(arr.slice(i, i + 2));
-    }
-  }
-  for (let i = chunks.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    [chunks[i], chunks[j]] = [chunks[j], chunks[i]];
-  }
-  const flat = chunks.flat();
-
-  const rings: FruitColor[][] = [];
-  for (let k = 0; k < ringCount; k++) {
-    rings.push(flat.slice(k * tilesPerRing, (k + 1) * tilesPerRing));
-  }
-
+): FruitColor[] {
   const grid: (number | null)[][] = Array.from({ length: gridRows }, () => Array(gridCols).fill(null));
   cars.forEach((car, idx) => {
     const { dr, dc } = dirDelta(car.dir);
@@ -236,7 +198,60 @@ function buildExactFruitsFromCars(
       freeColors.push(car.color);
     }
   }
+  return freeColors;
+}
 
+function buildGroupedFruitPool(
+  cars: ParkingGridCarConfig[],
+  specs: VehicleSpecConfig,
+  seed: number
+): FruitColor[] {
+  const rng = makeRng(seed + 4242);
+  const bag: FruitColor[] = [];
+  for (const car of cars) {
+    const cap = specs[car.size].capacity;
+    for (let k = 0; k < cap; k++) bag.push(car.color);
+  }
+  const byColor = new Map<FruitColor, FruitColor[]>();
+  for (const c of bag) {
+    if (!byColor.has(c)) byColor.set(c, []);
+    byColor.get(c)!.push(c);
+  }
+  const chunks: FruitColor[][] = [];
+  for (const arr of byColor.values()) {
+    for (let i = 0; i < arr.length; i += 2) {
+      chunks.push(arr.slice(i, i + 2));
+    }
+  }
+  for (let i = chunks.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [chunks[i], chunks[j]] = [chunks[j], chunks[i]];
+  }
+  return chunks.flat();
+}
+
+function buildExactFruitsFromCars(
+  board: CircularBoardConfig,
+  cars: ParkingGridCarConfig[],
+  specs: VehicleSpecConfig,
+  seed: number,
+  gridRows: number,
+  gridCols: number
+): (FruitColor | null)[][] {
+  const ringCount = board.ringRadii.length;
+  const tilesPerRing = board.tilesPerRing;
+  const totalSlots = ringCount * tilesPerRing;
+  const flat = buildGroupedFruitPool(cars, specs, seed);
+  if (flat.length !== totalSlots) {
+    throw new Error(`Exact 1:1 circular mismatch: cars cap=${flat.length} != board slots=${totalSlots}`);
+  }
+
+  const rings: FruitColor[][] = [];
+  for (let k = 0; k < ringCount; k++) {
+    rings.push(flat.slice(k * tilesPerRing, (k + 1) * tilesPerRing));
+  }
+
+  const freeColors = getFreeCarColors(cars, specs, gridRows, gridCols);
   const innerSet = new Set(rings[0]);
   let replaceCursor = 1;
   for (const fc of freeColors.slice(0, 4)) {
@@ -259,16 +274,102 @@ function buildExactFruitsFromCars(
   return rings;
 }
 
-/**
- * 第 1 关：新手流畅关（2 圈 × 16 槽 = 32 颗果蔬，4 色，6 辆车严格 1:1 = 32 容量）
- * - 车型配比：2 辆 M(8) + 4 辆 S(4) = 32
- */
+function buildExactRectFruitsFromCars(
+  rectBoard: RectBoardConfig,
+  cars: ParkingGridCarConfig[],
+  specs: VehicleSpecConfig,
+  reservePerSpawner: number,
+  seed: number,
+  gridRows: number,
+  gridCols: number
+): { lanes: (FruitColor | null)[][]; reserves: FruitColor[][] } {
+  const flat = buildGroupedFruitPool(cars, specs, seed + 131);
+  const visibleSlots = rectBoard.lanes.reduce((acc, l) => acc + l.cells, 0);
+  const spawnerCount = rectBoard.lanes.filter((l) => l.hasSpawner).length;
+  const expectedTotal = visibleSlots + spawnerCount * reservePerSpawner;
+
+  if (flat.length !== expectedTotal) {
+    throw new Error(
+      `Exact 1:1 rect mismatch: cars cap=${flat.length} != visible(${visibleSlots}) + reserves(${spawnerCount * reservePerSpawner})`
+    );
+  }
+
+  let cursor = 0;
+  const lanes: FruitColor[][] = rectBoard.lanes.map((lane) => {
+    const arr = flat.slice(cursor, cursor + lane.cells);
+    cursor += lane.cells;
+    return arr;
+  });
+
+  const reserves: FruitColor[][] = rectBoard.lanes.map((lane) => {
+    if (!lane.hasSpawner || reservePerSpawner <= 0) return [];
+    const q = flat.slice(cursor, cursor + reservePerSpawner);
+    cursor += reservePerSpawner;
+    return q;
+  });
+
+  // 确保开局直接贴近公路的前排 (depth = 0) 尽量覆盖首批无阻挡车辆颜色，体验流畅
+  const freeColors = getFreeCarColors(cars, specs, gridRows, gridCols);
+  const frontColors = new Set(lanes.map((row) => row[0]));
+  let replaceLane = 0;
+  for (const fc of freeColors.slice(0, 4)) {
+    if (frontColors.has(fc)) continue;
+    outer: for (let li = 0; li < lanes.length; li++) {
+      for (let d = 1; d < lanes[li].length; d++) {
+        if (lanes[li][d] === fc) {
+          const targetLi = replaceLane % lanes.length;
+          const prev = lanes[targetLi][0];
+          lanes[targetLi][0] = fc;
+          lanes[li][d] = prev;
+          frontColors.add(fc);
+          replaceLane += 2;
+          break outer;
+        }
+      }
+    }
+  }
+
+  return { lanes, reserves };
+}
+
+function buildRectLanes(
+  rows: number,
+  cols: number,
+  roadSpanCols: number,
+  roadStartCols: number[],
+  spawnerPredicate: (row: number, side: 'left' | 'right') => boolean
+): RectLaneConfig[] {
+  const lanes: RectLaneConfig[] = [];
+  for (let r = 0; r < rows; r++) {
+    const rc = roadStartCols[r];
+    const leftCells = rc;
+    const rightCells = cols - (rc + roadSpanCols);
+    lanes.push({
+      laneIndex: lanes.length,
+      row: r,
+      side: 'left',
+      cells: leftCells,
+      hasSpawner: leftCells > 0 && spawnerPredicate(r, 'left'),
+    });
+    lanes.push({
+      laneIndex: lanes.length,
+      row: r,
+      side: 'right',
+      cells: rightCells,
+      hasSpawner: rightCells > 0 && spawnerPredicate(r, 'right'),
+    });
+  }
+  return lanes;
+}
+
+// ======================= 圆形模式关卡 (1, 2, 3...) =======================
+
 const LEVEL_1_COLORS: FruitColor[] = ['red', 'yellow', 'blue', 'green'];
 const LEVEL_1_CARS: ParkingGridCarConfig[] = [
   { color: 'red', size: 'M', dir: 'U', row: 0, col: 0 },    // cap 8
   { color: 'green', size: 'S', dir: 'U', row: 0, col: 2 },  // cap 4
   { color: 'blue', size: 'M', dir: 'U', row: 0, col: 3 },   // cap 8
-  { color: 'yellow', size: 'S', dir: 'U', row: 1, col: 2 }, // 被 green(0,2) 挡住 | cap 4
+  { color: 'yellow', size: 'S', dir: 'U', row: 1, col: 2 }, // cap 4
   { color: 'green', size: 'S', dir: 'L', row: 2, col: 1 },  // cap 4
   { color: 'yellow', size: 'S', dir: 'R', row: 2, col: 3 }, // cap 4
 ];
@@ -288,7 +389,8 @@ const LEVEL_1_BOARD: CircularBoardConfig = {
 export const LEVEL_1_CONFIG: LevelConfig = {
   levelId: 1,
   name: '第 1 关',
-  subtitle: '新手引导 · 2圈4色 · 1:1 精准匹配',
+  subtitle: '圆形新手 · 2圈4色 · 径向直落',
+  boardMode: 'circular',
   isTutorial: true,
   enableThreeMerge: false,
   colors: LEVEL_1_COLORS,
@@ -312,11 +414,7 @@ export const LEVEL_1_CONFIG: LevelConfig = {
   },
 };
 
-/**
- * 第 2 关：8 圈 × 34 槽 = 272 颗果蔬，9 色（全肉眼零色差对齐）；
- * 下方 9 × 10 高密度车阵：6 辆 L(12) + 14 辆 M(8) + 22 辆 S(4) = 72 + 112 + 88 = 272 容量！
- */
-const ALL_9_COLORS: FruitColor[] = [
+export const ALL_9_COLORS: FruitColor[] = [
   'red',
   'yellow',
   'blue',
@@ -345,7 +443,8 @@ export function createHighDensityLevel(levelId: number, seedBase: number): Level
   return {
     levelId,
     name: `第 ${levelId} 关`,
-    subtitle: '难度飙升 · 8圈9色 · 高密挪车',
+    subtitle: '圆形进阶 · 8圈9色 · 高密挪车',
+    boardMode: 'circular',
     enableThreeMerge: false,
     colors: ALL_9_COLORS,
     board: LEVEL_2_BOARD,
@@ -371,10 +470,159 @@ export function createHighDensityLevel(levelId: number, seedBase: number): Level
 
 export const LEVEL_2_CONFIG: LevelConfig = createHighDensityLevel(2, 202606);
 
-export const PRESET_LEVELS: LevelConfig[] = [LEVEL_1_CONFIG, LEVEL_2_CONFIG];
+// ======================= 矩形模式关卡 (101, 102, 103...) =======================
+
+const RECT_L1_ROAD_START_COLS = [4, 3, 2, 1, 2, 3];
+const RECT_L1_BOARD: RectBoardConfig = {
+  originX: 132,
+  originY: 100,
+  cellSize: 54,
+  tileSize: 46,
+  rows: 6,
+  cols: 9,
+  roadSpanCols: 3,
+  roadWidth: 66,
+  roadStartCols: RECT_L1_ROAD_START_COLS,
+  lanes: buildRectLanes(
+    6,
+    9,
+    3,
+    RECT_L1_ROAD_START_COLS,
+    (row, side) => (side === 'left' ? row % 2 === 0 : row % 2 === 1)
+  ),
+};
+
+// 4×4 停车场：1L(12) + 2M(8) + 5S(4) = 12 + 16 + 20 = 48（占格 3+4+5 = 12/16）
+// 与 6×6=36 可见 + 6箭头×2储备=12 合计 48 颗果蔬严格 1:1，开局即可见 L/M/S 全三类车型！
+const RECT_L1_CARS: ParkingGridCarConfig[] = [
+  { color: 'red', size: 'L', dir: 'L', row: 0, col: 0 },    // tail -> wait: dir L means head=col0, body extends R -> col0,1,2!
+  { color: 'yellow', size: 'S', dir: 'U', row: 0, col: 3 },
+  { color: 'blue', size: 'M', dir: 'U', row: 1, col: 0 },   // head=r1,c0, tail=r2,c0 (blocked by red above)
+  { color: 'green', size: 'M', dir: 'R', row: 1, col: 2 },  // head=r1,c2, tail=r1,c1 (clear R after S(0,3)? no col2 right is col3!)
+  { color: 'red', size: 'S', dir: 'R', row: 1, col: 3 },
+  { color: 'green', size: 'S', dir: 'U', row: 2, col: 1 },
+  { color: 'yellow', size: 'S', dir: 'D', row: 3, col: 0 },
+  { color: 'blue', size: 'S', dir: 'R', row: 3, col: 3 },
+];
+
+const RECT_L1_POOL = buildExactRectFruitsFromCars(
+  RECT_L1_BOARD,
+  RECT_L1_CARS,
+  DEFAULT_VEHICLE_SPECS,
+  2,
+  301,
+  4,
+  4
+);
+
+export const RECT_LEVEL_1_CONFIG: LevelConfig = {
+  levelId: 101,
+  name: '第 1 关',
+  subtitle: '矩形新手 · 折线双侧 · 箭头补位',
+  boardMode: 'rect',
+  isTutorial: true,
+  enableThreeMerge: false,
+  colors: LEVEL_1_COLORS,
+  board: LEVEL_1_BOARD,
+  initialRings: [],
+  rectBoard: RECT_L1_BOARD,
+  initialRectLanes: RECT_L1_POOL.lanes,
+  initialRectReserves: RECT_L1_POOL.reserves,
+  vehicleSpecs: DEFAULT_VEHICLE_SPECS,
+  capacity: {
+    policy: 'Separate',
+    baseParkingSlots: 5,
+    maxParkingSlots: 7,
+    maxOnTrackVehicles: 5,
+  },
+  vehicleSpeed: 315,
+  minVehicleGap: 66,
+  animTimeoutSec: 3.0,
+  dispatchMode: 'ParkingJam',
+  parkingGrid: {
+    rows: 4,
+    cols: 4,
+    cars: RECT_L1_CARS,
+  },
+};
+
+const RECT_L2_ROAD_START_COLS = [9, 8, 7, 6, 5, 4, 5, 6, 7];
+const RECT_L2_LEFT_SPAWN_ROWS = new Set([0, 1, 3, 4, 6, 8]);
+const RECT_L2_RIGHT_SPAWN_ROWS = new Set([0, 2, 4, 5, 7, 8]);
+const RECT_L2_BOARD: RectBoardConfig = {
+  originX: 97.5,
+  originY: 96,
+  cellSize: 37,
+  tileSize: 31,
+  rows: 9,
+  cols: 15,
+  roadSpanCols: 3,
+  roadWidth: 46,
+  roadStartCols: RECT_L2_ROAD_START_COLS,
+  lanes: buildRectLanes(9, 15, 3, RECT_L2_ROAD_START_COLS, (row, side) =>
+    side === 'left' ? RECT_L2_LEFT_SPAWN_ROWS.has(row) : RECT_L2_RIGHT_SPAWN_ROWS.has(row)
+  ),
+};
+
+export function createHighDensityRectLevel(levelId: number, seedBase: number): LevelConfig {
+  // 8×9 停车场：6L(72) + 12M(96) + 12S(48) = 216 容量（占 54/72 格）
+  // 9×12 = 108 可见 + 12箭头×9储备 = 108 储备 = 216 颗果蔬严格 1:1
+  const cars = generatePeelableParkingCars(8, 9, 6, 12, 12, ALL_9_COLORS, seedBase);
+  const { lanes, reserves } = buildExactRectFruitsFromCars(
+    RECT_L2_BOARD,
+    cars,
+    DEFAULT_VEHICLE_SPECS,
+    9,
+    seedBase,
+    8,
+    9
+  );
+  const displayNo = levelId >= 100 ? levelId - 100 : levelId;
+  return {
+    levelId,
+    name: `第 ${displayNo} 关`,
+    subtitle: '矩形进阶 · 双弯折线 · 9色补位',
+    boardMode: 'rect',
+    enableThreeMerge: false,
+    colors: ALL_9_COLORS,
+    board: LEVEL_2_BOARD,
+    initialRings: [],
+    rectBoard: RECT_L2_BOARD,
+    initialRectLanes: lanes,
+    initialRectReserves: reserves,
+    vehicleSpecs: DEFAULT_VEHICLE_SPECS,
+    capacity: {
+      policy: 'Separate',
+      baseParkingSlots: 5,
+      maxParkingSlots: 7,
+      maxOnTrackVehicles: 5,
+    },
+    vehicleSpeed: 335,
+    minVehicleGap: 54,
+    animTimeoutSec: 3.0,
+    dispatchMode: 'ParkingJam',
+    parkingGrid: {
+      rows: 8,
+      cols: 9,
+      cars,
+    },
+  };
+}
+
+export const RECT_LEVEL_2_CONFIG: LevelConfig = createHighDensityRectLevel(102, 404608);
+
+export const PRESET_LEVELS: LevelConfig[] = [
+  LEVEL_1_CONFIG,
+  LEVEL_2_CONFIG,
+  RECT_LEVEL_1_CONFIG,
+  RECT_LEVEL_2_CONFIG,
+];
 
 export function getLevelById(levelId: number): LevelConfig {
   const found = PRESET_LEVELS.find((l) => l.levelId === levelId);
   if (found) return found;
+  if (levelId >= 100) {
+    return createHighDensityRectLevel(levelId, 404608 + levelId * 997);
+  }
   return createHighDensityLevel(levelId, 202606 + levelId * 997);
 }

@@ -1,6 +1,8 @@
 import type { AnimLockGuard } from './AnimLockGuard';
+import type { IBoardModel, IRefillStrategy, RefillBuildResult, SerializedBoardData } from './IBoardModel';
 import type {
   AnimToken,
+  BoardMode,
   CircularBoardConfig,
   FruitColor,
   TileId,
@@ -10,21 +12,15 @@ import type {
   VehicleColor,
 } from './types';
 
-export interface IRefillStrategy {
-  buildAndApplyPlan(
-    board: BoardModel,
-    lockGuard: AnimLockGuard,
-    levelGen: number,
-    timeoutSec: number
-  ): { token: AnimToken; moves: TileMoveStep[] } | null;
-}
+export type { IRefillStrategy, RefillBuildResult } from './IBoardModel';
 
 /**
  * 多层同心环 / Ω 马蹄形开口环棋盘唯一数据源：
  * - 严格内圈铁律：只允许消除第 0 圈（最内圈）且状态为 Idle 的果蔬；
  * - 支持排序聚类与万能车外圈 1:1 色差静态配平。
  */
-export class BoardModel {
+export class BoardModel implements IBoardModel {
+  readonly mode: BoardMode = 'circular';
   readonly config: CircularBoardConfig;
   private tiles = new Map<TileId, TileModel>();
   private rings: (TileId | null)[][] = [];
@@ -43,6 +39,10 @@ export class BoardModel {
       this.config.arcSpanDeg > 0 &&
       this.config.arcSpanDeg < 359
     );
+  }
+
+  getBoardCenter(): Vec2 {
+    return { x: this.config.centerX, y: this.config.centerY };
   }
 
   reset(initialRings: (FruitColor | null)[][]): void {
@@ -137,6 +137,14 @@ export class BoardModel {
     return n;
   }
 
+  visibleRemainingCount(): number {
+    return this.remainingCount();
+  }
+
+  reserveRemainingCount(): number {
+    return 0;
+  }
+
   countRemainingByColor(): Record<FruitColor, number> {
     const counts = {} as Record<FruitColor, number>;
     for (const t of this.tiles.values()) {
@@ -196,12 +204,6 @@ export class BoardModel {
     return t;
   }
 
-  /**
-   * 万能车吸收异色果蔬后在外圈执行严格 1:1 供需配平：
-   * - 当刚从第 0 圈吸走 1 颗 `collectedColor` 导致 `boardCount[collectedColor] < pureVehicleDemand[collectedColor]` 时，
-   *   从最外圈 (ring = K-1 -> 0) 找到 1 颗当前处于富余状态 (`boardCount[e] > pureVehicleDemand[e]`) 的果蔬，
-   *   将其颜色静默替换为 `collectedColor`，确保任意时刻每种纯色均满足 Fruits[c] >= PureDemand[c]！
-   */
   rebalanceForRainbowCollection(
     collectedColor: FruitColor,
     pureVehicleDemandByColor: Partial<Record<FruitColor, number>>
@@ -210,10 +212,9 @@ export class BoardModel {
     const remainCollected = boardCounts[collectedColor] ?? 0;
     const demandCollected = pureVehicleDemandByColor[collectedColor] ?? 0;
     if (remainCollected >= demandCollected) {
-      return false; // collectedColor 本身就在富余额度内，无需替换
+      return false;
     }
 
-    // 找出所有当前在棋盘上处于富余状态的颜色集合
     const excessColors = new Set<FruitColor>();
     for (const [cStr, cnt] of Object.entries(boardCounts)) {
       const c = cStr as FruitColor;
@@ -224,7 +225,6 @@ export class BoardModel {
 
     const K = this.rings.length;
     const N = this.config.tilesPerRing;
-    // 优先在最外圈未暴露处（先 Idle，若无再含 Moving）替换
     for (const preferIdleOnly of [true, false]) {
       for (let k = K - 1; k >= 0; k--) {
         for (let i = 0; i < N; i++) {
@@ -322,21 +322,148 @@ export class BoardModel {
       })
     );
   }
+
+  serializeBoard(): SerializedBoardData {
+    return {
+      mode: 'circular',
+      rings: this.serializeRings(),
+    };
+  }
+
+  restoreBoard(data: SerializedBoardData): void {
+    if (data.mode !== 'circular') {
+      throw new Error(`Circular BoardModel cannot restore mode=${data.mode}`);
+    }
+    this.reset(data.rings);
+  }
 }
 
 /**
- * 严格“近圈逐层耗尽优先”补位策略：
- * - 自内向外 (k = 0 .. K-2) 扫描空位，优先从紧邻外圈 donorRing = k + 1 查找 Idle 果蔬；
- * - 【关键防越层铁律】：只要紧邻外圈 donorRing 仍有任何残留果蔬（包括尚在 Moving 锁定中的果蔬），
- *   绝不允许跳过 donorRing 去更外层 donorRing + 1 抓果，必须等待整层耗尽后才逐层向内递补！
+ * 圆形默认补位策略：严格同角径向直线下落（绝不向左/向右跨列侧滑）：
+ * - 每一条径向射线 `slot` 独立向圆心直线递补，绝不向 `slot ± d` 借果；
+ * - 若紧邻外圈同一射线位置仍有未落定的 `Moving` 果蔬，立即停止防止越层穿过；
+ * - 若整条射线外圈耗尽，第 0 圈该角位保持留空，等待周围清空即可，永不侧滑。
+ * - 为不同目的层附加轻度递进延迟（`delaySec`），呈现内层先落、外层依次跟进的直落手感。
  */
-export class RingNearFirstRefillStrategy implements IRefillStrategy {
+export class RadialStraightRefillStrategy implements IRefillStrategy<BoardModel> {
   buildAndApplyPlan(
     board: BoardModel,
     lockGuard: AnimLockGuard,
     levelGen: number,
     timeoutSec: number
-  ): { token: AnimToken; moves: TileMoveStep[] } | null {
+  ): RefillBuildResult | null {
+    const K = board.ringCount;
+    const N = board.config.tilesPerRing;
+    if (K <= 1) return null;
+
+    const work: (TileId | null)[][] = [];
+    const movableIds = new Set<TileId>();
+    const originSnapshot = new Map<
+      TileId,
+      { ring: number; slot: number; pos: Vec2; size: number; color: FruitColor }
+    >();
+
+    for (let k = 0; k < K; k++) {
+      const row: (TileId | null)[] = [];
+      for (let i = 0; i < N; i++) {
+        const t = board.getTileAt(k, i);
+        if (t && t.state !== 'Removed') {
+          row.push(t.id);
+          if (t.state === 'Idle') {
+            movableIds.add(t.id);
+            originSnapshot.set(t.id, {
+              ring: t.ring,
+              slot: t.slot,
+              pos: { ...t.logicalPos },
+              size: t.targetSize,
+              color: t.color,
+            });
+          }
+        } else {
+          row.push(null);
+        }
+      }
+      work.push(row);
+    }
+
+    let anyMoved = false;
+    for (let slot = 0; slot < N; slot++) {
+      for (let k = 0; k < K - 1; k++) {
+        if (work[k][slot] !== null) continue;
+        for (let donorRing = k + 1; donorRing < K; donorRing++) {
+          const tid = work[donorRing][slot];
+          if (tid === null) continue;
+          if (!movableIds.has(tid)) {
+            // 同一径向射线尚有 Moving 中的果蔬未落定，严格禁止越层穿过
+            break;
+          }
+          work[donorRing][slot] = null;
+          work[k][slot] = tid;
+          anyMoved = true;
+          break;
+        }
+      }
+    }
+
+    if (!anyMoved) return null;
+
+    const pendingMoves: Omit<TileMoveStep, 'taskId'>[] = [];
+    for (let k = 0; k < K; k++) {
+      for (let slot = 0; slot < N; slot++) {
+        const tid = work[k][slot];
+        if (tid === null) continue;
+        const orig = originSnapshot.get(tid);
+        if (!orig) continue;
+        if (orig.ring !== k || orig.slot !== slot) {
+          pendingMoves.push({
+            tileId: tid,
+            color: orig.color,
+            fromRing: orig.ring,
+            fromSlot: orig.slot,
+            toRing: k,
+            toSlot: slot,
+            fromPos: orig.pos,
+            toPos: board.computeSlotPos(k, slot),
+            fromSize: orig.size,
+            toSize: board.getRingTileSize(k),
+            delaySec: Math.min(0.18, k * 0.045),
+          });
+        }
+      }
+    }
+
+    if (pendingMoves.length === 0) return null;
+
+    const moves: TileMoveStep[] = pendingMoves.map((m) => ({
+      ...m,
+      taskId: lockGuard.allocateTaskId(),
+    }));
+    const token = lockGuard.openGroup(
+      levelGen,
+      moves.map((m) => m.tileId),
+      moves.map((m) => m.taskId),
+      timeoutSec
+    );
+    if (token === 0) return null;
+
+    for (const m of moves) {
+      board.moveTileLogical(m.tileId, m.toRing, m.toSlot, token);
+    }
+
+    return { token, moves, spawns: [] };
+  }
+}
+
+/**
+ * 可选扩展策略（相邻角位最近补位）：保留以示算法策略可插拔，默认不再启用以免造成跨列侧滑。
+ */
+export class RingNearFirstRefillStrategy implements IRefillStrategy<BoardModel> {
+  buildAndApplyPlan(
+    board: BoardModel,
+    lockGuard: AnimLockGuard,
+    levelGen: number,
+    timeoutSec: number
+  ): RefillBuildResult | null {
     const K = board.ringCount;
     const N = board.config.tilesPerRing;
     if (K <= 1) return null;
@@ -409,7 +536,6 @@ export class RingNearFirstRefillStrategy implements IRefillStrategy {
             anyMoved = true;
             break;
           }
-          // 若当前外层还有 Moving 中的果蔬未落定，严格禁止越层去更外圈抓取！
           const ringHasAnyRemaining = work[donorRing].some((id) => id !== null);
           if (ringHasAnyRemaining) {
             break;
@@ -449,16 +575,18 @@ export class RingNearFirstRefillStrategy implements IRefillStrategy {
       ...m,
       taskId: lockGuard.allocateTaskId(),
     }));
-    const tileIds = moves.map((m) => m.tileId);
-    const taskIds = moves.map((m) => m.taskId);
-
-    const token = lockGuard.openGroup(levelGen, tileIds, taskIds, timeoutSec);
+    const token = lockGuard.openGroup(
+      levelGen,
+      moves.map((m) => m.tileId),
+      moves.map((m) => m.taskId),
+      timeoutSec
+    );
     if (token === 0) return null;
 
     for (const m of moves) {
       board.moveTileLogical(m.tileId, m.toRing, m.toSlot, token);
     }
 
-    return { token, moves };
+    return { token, moves, spawns: [] };
   }
 }

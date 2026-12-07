@@ -2,6 +2,7 @@ export type TileId = number;
 export type VehicleId = number;
 export type AnimToken = number;
 export type AnimTaskId = number;
+export type BoardMode = 'circular' | 'rect';
 
 export type FruitColor =
   | 'red'
@@ -60,6 +61,27 @@ export interface CircularBoardConfig {
   arcSpanDeg?: number;
 }
 
+export interface RectLaneConfig {
+  laneIndex: number;
+  row: number;
+  side: 'left' | 'right';
+  cells: number;
+  hasSpawner: boolean;
+}
+
+export interface RectBoardConfig {
+  originX: number;
+  originY: number;
+  cellSize: number;
+  tileSize: number;
+  rows: number;
+  cols: number;
+  roadSpanCols: number;
+  roadWidth: number;
+  roadStartCols: number[];
+  lanes: RectLaneConfig[];
+}
+
 export interface VehicleSpecConfig {
   S: { capacity: number; footprint: number };
   M: { capacity: number; footprint: number };
@@ -110,12 +132,16 @@ export interface LevelConfig {
   levelId: number;
   name: string;
   subtitle: string;
+  boardMode: BoardMode;
   isTutorial?: boolean;
   /** 可选：候车区 3 辆同色自动合车开关（默认关闭） */
   enableThreeMerge?: boolean;
   colors: FruitColor[];
   board: CircularBoardConfig;
   initialRings: (FruitColor | null)[][];
+  rectBoard?: RectBoardConfig;
+  initialRectLanes?: (FruitColor | null)[][];
+  initialRectReserves?: FruitColor[][];
   vehicleSpecs: VehicleSpecConfig;
   capacity: CapacityConfig;
   vehicleSpeed: number;
@@ -172,19 +198,36 @@ export interface TileMoveStep {
   toPos: Vec2;
   fromSize: number;
   toSize: number;
+  delaySec?: number;
+}
+
+export interface TileSpawnStep {
+  taskId: AnimTaskId;
+  tileId: TileId;
+  color: FruitColor;
+  laneIndex: number;
+  toDepth: number;
+  fromPos: Vec2;
+  toPos: Vec2;
+  size: number;
+  delaySec?: number;
 }
 
 export interface RefillPlan {
   levelGen: number;
   token: AnimToken;
   moves: TileMoveStep[];
+  spawns: TileSpawnStep[];
 }
 
 export interface GameRuntimeSnapshot {
   levelId: number;
   levelGen: number;
+  boardMode: BoardMode;
   status: GameStatus;
   remainingTiles: number;
+  visibleRemainingTiles: number;
+  reserveRemainingTiles: number;
   totalInitialTiles: number;
   remainingParkingCars: number;
   innerRingColors: FruitColor[];

@@ -1,6 +1,6 @@
+import type { SerializedBoardData } from './IBoardModel';
 import type {
   CapacityPolicy,
-  FruitColor,
   GameStatus,
   ItemSlotState,
   ItemType,
@@ -8,7 +8,7 @@ import type {
 } from './types';
 
 export interface SerializedGameState {
-  version: 3;
+  version: 4;
   savedAt: number;
   levelId: number;
   policy: CapacityPolicy;
@@ -19,7 +19,7 @@ export interface SerializedGameState {
   diamonds: number;
   nextVehicleId: number;
   nextRouteProgress: number;
-  rings: (FruitColor | null)[][];
+  boardData: SerializedBoardData;
   vehicles: VehicleModel[];
   parkingSlots: (number | null)[];
   vipSlots: number[];
@@ -29,7 +29,7 @@ export interface SerializedGameState {
 }
 
 export class GameStateSerializer {
-  static readonly STORAGE_KEY = 'farm_ring_game_save_v3';
+  static readonly STORAGE_KEY = 'farm_ring_game_save_v4';
 
   static stringify(state: SerializedGameState): string {
     return JSON.stringify(state);
@@ -38,7 +38,7 @@ export class GameStateSerializer {
   static parse(json: string): SerializedGameState | null {
     try {
       const obj = JSON.parse(json) as Partial<SerializedGameState>;
-      if (!obj || obj.version !== 3 || typeof obj.levelId !== 'number' || !Array.isArray(obj.rings)) {
+      if (!obj || obj.version !== 4 || typeof obj.levelId !== 'number' || !obj.boardData) {
         return null;
       }
       return obj as SerializedGameState;

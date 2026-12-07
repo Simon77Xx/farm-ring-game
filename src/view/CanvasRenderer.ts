@@ -1,5 +1,7 @@
 import { DIAMOND_PACKAGES } from '../core/ItemController';
+import type { RectBoardModel } from '../core/RectBoardModel';
 import {
+  PolylineTrackPath,
   TRACK_IMG_CENTER_X,
   TRACK_IMG_CENTER_Y,
   TRACK_IMG_RADIUS,
@@ -8,12 +10,16 @@ import {
 import { COLOR_HEX_MAP } from '../config/themeConfig';
 import type { GameController } from '../core/GameController';
 import type {
+  BoardMode,
+  Dir8,
   FruitColor,
   GridDir,
   ItemType,
   Vec2,
+  VehicleColor,
   VehicleId,
   VehicleModel,
+  VehicleSize,
 } from '../core/types';
 import type { AnimRegistry } from './AnimRegistry';
 import type { AssetLoader } from './AssetLoader';
@@ -24,6 +30,7 @@ export interface HitRegion {
     | 'hud_speed'
     | 'hud_settings'
     | 'hud_diamond_shop'
+    | 'hud_mode'
     | 'item'
     | 'parking_slot'
     | 'vip_slot'
@@ -91,11 +98,23 @@ interface BlockedShakeFx {
   duration: number;
 }
 
+const DIR8_TO_RAD: Record<Dir8, number> = {
+  R: 0,
+  DR: Math.PI / 4,
+  D: Math.PI / 2,
+  DL: (3 * Math.PI) / 4,
+  L: Math.PI,
+  UL: -(3 * Math.PI) / 4,
+  U: -Math.PI / 2,
+  UR: -Math.PI / 4,
+};
+
 /**
- * 750×1334 竖屏五段式渲染器：
- * - 修复收集特效严格向内直飞实时车身、连击文字不飘入外圈；
- * - 停车场/候车槽/VIP专位/在轨车辆全程标示不挡箭头的 4/8/12 运输容量；
- * - 底部并排 4 个金色道具按钮：刷新 / 消除(VIP) / 排序 / 万能车。
+ * 750×1334 竖屏五段式双模式（圆形 + 矩形）渲染器：
+ * - 使用 Sprite Atlas 绘制全部 S/M/L 车辆贴图，含带白色方向箭头的矢量 fallback；
+ * - 候车区与 VIP 专位不提供绿色自动发车指引，保留纯净玩家自主推理体验；
+ * - 收集特效严格向内直飞实时车身，连击文字安全置中不压外圈；
+ * - 停车场/候车槽/VIP专位/在轨车辆全程标示不挡箭头的 4/8/12 运输容量。
  */
 export class CanvasRenderer {
   static readonly LOGICAL_W = 750;
@@ -105,6 +124,7 @@ export class CanvasRenderer {
   private particles: ParticleFx[] = [];
   private floatTexts: FloatTextFx[] = [];
   private shakes = new Map<VehicleId, BlockedShakeFx>();
+  private spawnerFlashes = new Map<number, number>();
   private bannerText = '';
   private bannerTimer = 0;
   private levelIntroText = '';
@@ -113,7 +133,6 @@ export class CanvasRenderer {
   private pulseClock = 0;
   private hitRegions: HitRegion[] = [];
   private activeModal: ActiveModal = { type: 'none' };
-  private showTutorialHint = true;
 
   constructor(
     private readonly assets: AssetLoader,
@@ -132,14 +151,14 @@ export class CanvasRenderer {
     this.activeModal = modal;
   }
 
-  setTutorialHint(show: boolean): void {
-    this.showTutorialHint = show;
-  }
-
   showLevelIntro(title: string, sub: string, sec = 2.1): void {
     this.levelIntroText = title;
     this.levelIntroSub = sub;
     this.levelIntroTimer = sec;
+  }
+
+  flashSpawner(laneIndex: number, sec = 0.55): void {
+    this.spawnerFlashes.set(laneIndex, sec);
   }
 
   clearEffects(): void {
@@ -147,6 +166,7 @@ export class CanvasRenderer {
     this.particles = [];
     this.floatTexts = [];
     this.shakes.clear();
+    this.spawnerFlashes.clear();
     this.bannerText = '';
     this.bannerTimer = 0;
   }
@@ -156,7 +176,6 @@ export class CanvasRenderer {
     this.bannerTimer = sec;
   }
 
-  /** 内圈果蔬直飞实时车厢（杜绝外圈飞散假象） */
   spawnFlyFruit(
     color: FruitColor,
     from: Vec2,
@@ -173,7 +192,6 @@ export class CanvasRenderer {
       elapsed: 0,
       duration: 0.18,
     });
-    // 粒子收敛在最内圈接触点极小半径范围内（不向外圈溅射）
     for (let i = 0; i < 4; i++) {
       const ang = (Math.PI * 2 * i) / 4 + Math.random() * 0.5;
       const spd = 25 + Math.random() * 35;
@@ -189,12 +207,11 @@ export class CanvasRenderer {
       });
     }
     if (combo >= 3 && combo % 2 === 1) {
-      // 飘字固定在中心小岛安全区，绝不覆盖外圈果蔬！
       this.floatTexts = this.floatTexts.filter((t) => !t.text.startsWith('连击'));
       this.floatTexts.push({
         text: `连击 ×${combo}`,
         x: hubCenter.x,
-        y: hubCenter.y - 46,
+        y: hubCenter.y - 44,
         color: '#fef08a',
         size: combo >= 10 ? 24 : 20,
         elapsed: 0,
@@ -236,9 +253,7 @@ export class CanvasRenderer {
     for (let i = this.flyingFruits.length - 1; i >= 0; i--) {
       const f = this.flyingFruits[i];
       f.elapsed += scaledDt > 0 ? scaledDt : rawDt;
-      if (f.elapsed >= f.duration) {
-        this.flyingFruits.splice(i, 1);
-      }
+      if (f.elapsed >= f.duration) this.flyingFruits.splice(i, 1);
     }
 
     for (let i = this.particles.length - 1; i >= 0; i--) {
@@ -260,6 +275,12 @@ export class CanvasRenderer {
       s.elapsed += rawDt;
       if (s.elapsed >= s.duration) this.shakes.delete(vid);
     }
+
+    for (const [li, rem] of Array.from(this.spawnerFlashes.entries())) {
+      const next = rem - rawDt;
+      if (next <= 0) this.spawnerFlashes.delete(li);
+      else this.spawnerFlashes.set(li, next);
+    }
   }
 
   render(ctx: CanvasRenderingContext2D, gc: GameController, winAutoTimerSec = 0): void {
@@ -278,6 +299,58 @@ export class CanvasRenderer {
     this.drawEffects(ctx, gc);
     this.drawHudAndItems(ctx, gc, W, H);
     this.drawOverlays(ctx, gc, W, H, winAutoTimerSec);
+  }
+
+  private drawCarSpriteOrFallback(
+    ctx: CanvasRenderingContext2D,
+    size: VehicleSize,
+    dir8: Dir8,
+    color: VehicleColor,
+    cx: number,
+    cy: number,
+    maxW: number,
+    maxH: number
+  ): { drawW: number; drawH: number } {
+    const sp = this.assets.getCar(size, dir8, color);
+    if (sp) {
+      const ratio = Math.min(maxW / sp.sw, maxH / sp.sh);
+      const drawW = sp.sw * ratio;
+      const drawH = sp.sh * ratio;
+      ctx.drawImage(sp.img, sp.sx, sp.sy, sp.sw, sp.sh, cx - drawW / 2, cy - drawH / 2, drawW, drawH);
+      return { drawW, drawH };
+    }
+
+    // 矢量 Fallback（带白色黑边方向箭头，绝不出现无箭头色块）
+    const drawW = maxW * 0.92;
+    const drawH = maxH * 0.92;
+    this.roundRect(ctx, cx - drawW / 2, cy - drawH / 2, drawW, drawH, 10);
+    ctx.fillStyle = COLOR_HEX_MAP[color];
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.5)';
+    ctx.stroke();
+
+    const arrowLen = Math.min(drawW, drawH) * 0.34;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(DIR8_TO_RAD[dir8] + Math.PI / 2);
+    ctx.beginPath();
+    ctx.moveTo(0, -arrowLen);
+    ctx.lineTo(arrowLen * 0.72, arrowLen * 0.05);
+    ctx.lineTo(arrowLen * 0.28, arrowLen * 0.05);
+    ctx.lineTo(arrowLen * 0.28, arrowLen * 0.85);
+    ctx.lineTo(-arrowLen * 0.28, arrowLen * 0.85);
+    ctx.lineTo(-arrowLen * 0.28, arrowLen * 0.05);
+    ctx.lineTo(-arrowLen * 0.72, arrowLen * 0.05);
+    ctx.closePath();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#0f172a';
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.restore();
+
+    return { drawW, drawH };
   }
 
   private drawBgLayer(ctx: CanvasRenderingContext2D, gc: GameController, W: number, H: number): void {
@@ -305,41 +378,87 @@ export class CanvasRenderer {
       ctx.stroke();
     }
 
-    const b = gc.getConfig().board;
-    const outerR = (b.ringRadii[b.ringRadii.length - 1] ?? 260) + (b.ringTileSizes[b.ringTileSizes.length - 1] ?? 32) * 0.65;
-    const innerR = Math.max(46, (b.ringRadii[0] ?? 120) - 20);
-    if (b.arcStartDeg !== undefined && b.arcSpanDeg !== undefined) {
-      const a0 = ((b.arcStartDeg - 2) * Math.PI) / 180;
-      const a1 = ((b.arcStartDeg + b.arcSpanDeg + 2) * Math.PI) / 180;
-      const midR = (outerR + innerR) / 2;
-      const bandW = outerR - innerR;
-      ctx.lineCap = 'round';
-      ctx.shadowColor = 'rgba(15, 23, 42, 0.12)';
-      ctx.shadowBlur = 16;
-      ctx.shadowOffsetY = 4;
-      ctx.beginPath();
-      ctx.arc(b.centerX, b.centerY, midR, a0, a1);
-      ctx.lineWidth = bandW + 6;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-      ctx.stroke();
-      ctx.shadowColor = 'transparent';
-      ctx.lineWidth = bandW;
-      ctx.strokeStyle = 'rgba(248, 251, 245, 0.88)';
-      ctx.stroke();
-      ctx.lineCap = 'butt';
-    } else {
-      ctx.fillStyle = 'rgba(248, 251, 245, 0.88)';
-      ctx.beginPath();
-      ctx.arc(b.centerX, b.centerY, outerR, 0, Math.PI * 2);
+    const cfg = gc.getConfig();
+    if (cfg.boardMode === 'rect' && cfg.rectBoard) {
+      const rb = cfg.rectBoard;
+      const bw = rb.cols * rb.cellSize;
+      const bh = rb.rows * rb.cellSize;
+      // 暖木质外框
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.20)';
+      ctx.shadowBlur = 14;
+      ctx.shadowOffsetY = 5;
+      this.roundRect(ctx, rb.originX - 14, rb.originY - 12, bw + 28, bh + 24, 18);
+      ctx.fillStyle = '#a86430';
       ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#6c3b17';
+      ctx.stroke();
+
+      // 棋盘米色内底
+      this.roundRect(ctx, rb.originX - 2, rb.originY - 2, bw + 4, bh + 4, 10);
+      ctx.fillStyle = '#f8f0da';
+      ctx.fill();
+
+      // 细格线
+      ctx.strokeStyle = 'rgba(180, 148, 104, 0.24)';
+      ctx.lineWidth = 1;
+      for (let c = 1; c < rb.cols; c++) {
+        ctx.beginPath();
+        ctx.moveTo(rb.originX + c * rb.cellSize, rb.originY);
+        ctx.lineTo(rb.originX + c * rb.cellSize, rb.originY + bh);
+        ctx.stroke();
+      }
+      for (let r = 1; r < rb.rows; r++) {
+        ctx.beginPath();
+        ctx.moveTo(rb.originX, rb.originY + r * rb.cellSize);
+        ctx.lineTo(rb.originX + bw, rb.originY + r * rb.cellSize);
+        ctx.stroke();
+      }
+    } else {
+      const b = cfg.board;
+      const outerR = (b.ringRadii[b.ringRadii.length - 1] ?? 260) + (b.ringTileSizes[b.ringTileSizes.length - 1] ?? 32) * 0.65;
+      const innerR = Math.max(46, (b.ringRadii[0] ?? 120) - 20);
+      if (b.arcStartDeg !== undefined && b.arcSpanDeg !== undefined) {
+        const a0 = ((b.arcStartDeg - 2) * Math.PI) / 180;
+        const a1 = ((b.arcStartDeg + b.arcSpanDeg + 2) * Math.PI) / 180;
+        const midR = (outerR + innerR) / 2;
+        const bandW = outerR - innerR;
+        ctx.lineCap = 'round';
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.12)';
+        ctx.shadowBlur = 16;
+        ctx.shadowOffsetY = 4;
+        ctx.beginPath();
+        ctx.arc(b.centerX, b.centerY, midR, a0, a1);
+        ctx.lineWidth = bandW + 6;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.stroke();
+        ctx.shadowColor = 'transparent';
+        ctx.lineWidth = bandW;
+        ctx.strokeStyle = 'rgba(248, 251, 245, 0.88)';
+        ctx.stroke();
+        ctx.lineCap = 'butt';
+      } else {
+        ctx.fillStyle = 'rgba(248, 251, 245, 0.88)';
+        ctx.beginPath();
+        ctx.arc(b.centerX, b.centerY, outerR, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
   }
 
   private drawTrackLayer(ctx: CanvasRenderingContext2D, gc: GameController): void {
-    const b = gc.getConfig().board;
+    const cfg = gc.getConfig();
     const track = gc.getTrack();
     const snap = gc.buildSnapshot();
+
+    if (cfg.boardMode === 'rect' && cfg.rectBoard && track instanceof PolylineTrackPath) {
+      this.drawRectTrackLayer(ctx, cfg.rectBoard, track, snap, gc.getSpeedScale());
+      return;
+    }
+
+    const b = cfg.board;
     ctx.save();
 
     const trackImg = this.assets.getTrack();
@@ -394,10 +513,122 @@ export class CanvasRenderer {
     ctx.restore();
   }
 
+  private drawRectTrackLayer(
+    ctx: CanvasRenderingContext2D,
+    rb: NonNullable<GameController['getConfig'] extends () => infer C ? C : never>['rectBoard'] & object,
+    track: PolylineTrackPath,
+    snap: ReturnType<GameController['buildSnapshot']>,
+    speedScale: number
+  ): void {
+    const pts = track.getCenterlinePoints();
+    if (pts.length < 2) return;
+    const { entryEnd, exitStart } = track.getRingEndpoints();
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const tracePath = () => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    };
+
+    // 路缘白边
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.24)';
+    ctx.shadowBlur = 8;
+    tracePath();
+    ctx.lineWidth = rb.roadWidth + 8;
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.stroke();
+    ctx.shadowColor = 'transparent';
+
+    // 路面主沥青色
+    tracePath();
+    ctx.lineWidth = rb.roadWidth;
+    ctx.strokeStyle = '#738296';
+    ctx.stroke();
+
+    // 中心流动虚线
+    tracePath();
+    ctx.lineWidth = 2.4;
+    ctx.setLineDash([10, 12]);
+    ctx.lineDashOffset = -this.pulseClock * 36 * speedScale;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.68)';
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 沿折线静态路面导引小箭头
+    for (let frac of [0.22, 0.5, 0.78]) {
+      const d = track.entryLength + track.ringLength * frac;
+      const pose = track.sample(d);
+      ctx.save();
+      ctx.translate(pose.pos.x, pose.pos.y);
+      ctx.rotate((pose.tangentDeg * Math.PI) / 180);
+      ctx.fillStyle = 'rgba(255,255,255,0.42)';
+      ctx.beginPath();
+      ctx.moveTo(7, 0);
+      ctx.lineTo(-4, -5);
+      ctx.lineTo(-4, 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 顶部离场隧道拱门
+    const tunW = rb.roadWidth + 14;
+    const tunY = exitStart.y - 26;
+    this.roundRect(ctx, exitStart.x - tunW / 2, tunY, tunW, 24, 12);
+    ctx.fillStyle = '#334155';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#f8fafc';
+    ctx.stroke();
+    ctx.fillStyle = '#0f172a';
+    this.roundRect(ctx, exitStart.x - rb.roadWidth * 0.36, tunY + 6, rb.roadWidth * 0.72, 16, 8);
+    ctx.fill();
+
+    // 底部进场入口徽记
+    ctx.fillStyle = '#475569';
+    this.roundRect(ctx, entryEnd.x - 18, rb.originY + rb.rows * rb.cellSize + 10, 36, 18, 8);
+    ctx.fill();
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '700 10px Microsoft YaHei, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('▲', entryEnd.x, rb.originY + rb.rows * rb.cellSize + 19.5);
+
+    // 左侧安全草地留给木框箭头，将“在轨 X/5”置于右下空白区（与左下 VIP 专位对称）绝不挨到木墙箭头数字！
+    const hubX = 692;
+    const hubY = 491;
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(hubX, hubY, 28, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = snap.onTrackCount >= snap.maxOnTrack ? '#ef4444' : '#64748b';
+    ctx.stroke();
+
+    ctx.fillStyle = snap.onTrackCount >= snap.maxOnTrack ? '#dc2626' : '#1e293b';
+    ctx.font = '700 17px GameNum, sans-serif';
+    ctx.fillText(`${snap.onTrackCount}/${snap.maxOnTrack}`, hubX, hubY - 5);
+    ctx.fillStyle = '#64748b';
+    ctx.font = '600 10px Microsoft YaHei, sans-serif';
+    ctx.fillText('在轨', hubX, hubY + 12);
+
+    ctx.restore();
+  }
+
   private drawBoardLayer(ctx: CanvasRenderingContext2D, gc: GameController): void {
     const board = gc.getBoard();
     const tiles = board.allActiveTiles();
-    tiles.sort((a, b) => b.ring - a.ring || a.slot - b.slot);
+
+    if (board.mode === 'rect') {
+      tiles.sort((a, b) => a.ring - b.ring || a.slot - b.slot);
+      this.drawRectSpawners(ctx, board as RectBoardModel);
+    } else {
+      tiles.sort((a, b) => b.ring - a.ring || a.slot - b.slot);
+    }
 
     for (const tile of tiles) {
       const animVis = this.animRegistry.getTileVisual(tile.id);
@@ -423,10 +654,57 @@ export class CanvasRenderer {
     }
   }
 
+  private drawRectSpawners(ctx: CanvasRenderingContext2D, board: RectBoardModel): void {
+    const rb = board.config;
+    const laneCfgs = board.getLaneConfigs();
+    for (const lane of laneCfgs) {
+      if (!lane.hasSpawner) continue;
+      const rem = board.getReserveCount(lane.laneIndex);
+      const flashRem = this.spawnerFlashes.get(lane.laneIndex) ?? 0;
+      const cy = rb.originY + (lane.row + 0.5) * rb.cellSize;
+      const isLeft = lane.side === 'left';
+      const wallX = isLeft ? rb.originX - 8 : rb.originX + rb.cols * rb.cellSize + 8;
+      const dirSign = isLeft ? 1 : -1;
+      const sz = flashRem > 0 ? 12 : 9.5;
+
+      ctx.save();
+      if (flashRem > 0) {
+        ctx.shadowColor = '#fde047';
+        ctx.shadowBlur = 12;
+      }
+      ctx.beginPath();
+      ctx.moveTo(wallX + dirSign * sz, cy);
+      ctx.lineTo(wallX - dirSign * (sz * 0.65), cy - sz * 0.72);
+      ctx.lineTo(wallX - dirSign * (sz * 0.65), cy + sz * 0.72);
+      ctx.closePath();
+      ctx.fillStyle = rem > 0 ? (flashRem > 0 ? '#fef08a' : '#f59e0b') : '#64748b';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = rem > 0 ? '#451a03' : '#334155';
+      ctx.stroke();
+
+      if (rem > 0) {
+        const badgeX = wallX - dirSign * 17;
+        ctx.font = '700 10.5px GameNum, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = '#1e293b';
+        ctx.strokeText(String(rem), badgeX, cy);
+        ctx.fillStyle = '#fef3c7';
+        ctx.fillText(String(rem), badgeX, cy);
+      }
+      ctx.restore();
+    }
+  }
+
   private drawOnTrackVehicles(ctx: CanvasRenderingContext2D, gc: GameController): void {
-    const b = gc.getConfig().board;
-    const roadWidth = TRACK_IMG_ROAD_WIDTH * (b.trackRadius / TRACK_IMG_RADIUS);
-    const maxCarSpan = Math.max(30, Math.round(roadWidth * 0.84));
+    const cfg = gc.getConfig();
+    const roadWidth =
+      cfg.boardMode === 'rect' && cfg.rectBoard
+        ? cfg.rectBoard.roadWidth
+        : TRACK_IMG_ROAD_WIDTH * (cfg.board.trackRadius / TRACK_IMG_RADIUS);
+    const maxCarSpan = Math.max(28, Math.round(roadWidth * 0.82));
 
     const vehicles = gc
       .getAllVehicles()
@@ -448,7 +726,6 @@ export class CanvasRenderer {
     cy: number,
     targetSpan: number
   ): void {
-    const img = this.assets.getCar(v.size, v.dir8, v.color);
     ctx.save();
     if (v.color === 'rainbow') {
       ctx.shadowColor = '#f472b6';
@@ -459,16 +736,7 @@ export class CanvasRenderer {
       ctx.shadowOffsetY = 3;
     }
 
-    if (img) {
-      const scale = targetSpan / Math.max(img.width, img.height);
-      const dw = img.width * scale;
-      const dh = img.height * scale;
-      ctx.drawImage(img, cx - dw / 2, cy - dh / 2, dw, dh);
-    } else {
-      this.roundRect(ctx, cx - targetSpan / 2, cy - targetSpan * 0.32, targetSpan, targetSpan * 0.64, 8);
-      ctx.fillStyle = COLOR_HEX_MAP[v.color];
-      ctx.fill();
-    }
+    this.drawCarSpriteOrFallback(ctx, v.size, v.dir8, v.color, cx, cy, targetSpan, targetSpan);
     ctx.shadowColor = 'transparent';
 
     const pillW = 26;
@@ -489,15 +757,11 @@ export class CanvasRenderer {
     ctx.restore();
   }
 
-  /**
-   * 独立 VIP 专属车位（位于左下草地空区 x=16..126, y=444..526，不占下方 5 格普通候车槽）
-   */
   private drawVipDock(ctx: CanvasRenderingContext2D, gc: GameController): void {
     const vipIds = gc.getVipSlotIds();
-    const innerColors = new Set(gc.getBoard().innerRingIdleColors());
     const selMode = gc.getSelectionMode();
     const dockX = 12;
-    const dockY = 456;
+    const dockY = 458;
     const dockW = 92;
     const dockH = 66;
 
@@ -528,16 +792,10 @@ export class CanvasRenderer {
     const frontVid = vipIds[0];
     const v = gc.getVehicle(frontVid);
     if (v && v.state === 'Parked') {
-      const canLaunch = v.color === 'rainbow' || innerColors.has(v.color);
       const cx = dockX + dockW / 2;
       const cy = dockY + 37;
-      const img = this.assets.getCar(v.size, 'U', v.color);
-      if (img) {
-        const ratio = Math.min(48 / img.width, 34 / img.height);
-        ctx.drawImage(img, cx - (img.width * ratio) / 2, cy - (img.height * ratio) / 2, img.width * ratio, img.height * ratio);
-      }
+      this.drawCarSpriteOrFallback(ctx, v.size, 'U', v.color, cx, cy, 48, 34);
 
-      // 同色剩余数小牌
       this.roundRect(ctx, cx - 15, dockY + dockH - 16, 30, 15, 6);
       ctx.fillStyle = COLOR_HEX_MAP[v.color];
       ctx.fill();
@@ -548,13 +806,13 @@ export class CanvasRenderer {
       ctx.font = '700 11px GameNum, sans-serif';
       ctx.fillText(String(v.remaining), cx, dockY + dockH - 8.5);
 
-      if (canLaunch || (selMode === 'rainbow' && v.color !== 'rainbow')) {
+      if (selMode === 'rainbow' && v.color !== 'rainbow') {
         this.roundRect(ctx, cx - 30, dockY - 12, 60, 16, 8);
-        ctx.fillStyle = selMode === 'rainbow' ? '#db2777' : '#16a34a';
+        ctx.fillStyle = '#db2777';
         ctx.fill();
         ctx.fillStyle = '#ffffff';
         ctx.font = '700 10px Microsoft YaHei, sans-serif';
-        ctx.fillText(selMode === 'rainbow' ? '点变万能' : '点击上轨', cx, dockY - 4);
+        ctx.fillText('点变万能', cx, dockY - 4);
       }
 
       this.hitRegions.push({
@@ -594,7 +852,6 @@ export class CanvasRenderer {
     ctx.stroke();
 
     const slotArr = slots.getSlotsReadonly();
-    const innerColors = new Set(gc.getBoard().innerRingIdleColors());
     const selMode = gc.getSelectionMode();
     const pulse = 0.5 + 0.5 * Math.sin(this.pulseClock * 6);
 
@@ -634,49 +891,34 @@ export class CanvasRenderer {
 
       const vid = slotArr[i];
       const v = vid !== null ? gc.getVehicle(vid) : undefined;
-      const canMatchNow =
-        v && v.state === 'Parked' && (v.color === 'rainbow' || innerColors.has(v.color));
       const canRainbowPick = v && v.state === 'Parked' && selMode === 'rainbow' && v.color !== 'rainbow';
 
       this.roundRect(ctx, bx, y, boxW, boxH, 12);
       ctx.fillStyle = canRainbowPick
         ? `rgba(244, 114, 182, ${0.42 + 0.25 * pulse})`
-        : canMatchNow
-        ? `rgba(167, 243, 208, ${0.42 + 0.25 * pulse})`
         : '#525b68';
       ctx.fill();
-      ctx.lineWidth = canRainbowPick || canMatchNow ? 2.8 : 1.8;
-      ctx.strokeStyle = canRainbowPick ? '#ec4899' : canMatchNow ? '#34d399' : '#d1d5db';
+      ctx.lineWidth = canRainbowPick ? 2.8 : 1.8;
+      ctx.strokeStyle = canRainbowPick ? '#ec4899' : '#d1d5db';
       ctx.stroke();
 
       if (v && v.state === 'Parked') {
         const cx = bx + boxW / 2;
         const cy = y + boxH / 2 - 4;
-        const img = this.assets.getCar(v.size, 'U', v.color);
-        if (img) {
-          const ratio = Math.min((boxW * 0.84) / img.width, (boxH * 0.72) / img.height);
-          ctx.drawImage(
-            img,
-            cx - (img.width * ratio) / 2,
-            cy - (img.height * ratio) / 2,
-            img.width * ratio,
-            img.height * ratio
-          );
-        }
+        this.drawCarSpriteOrFallback(ctx, v.size, 'U', v.color, cx, cy, boxW * 0.84, boxH * 0.72);
 
-        // 手动点击提醒微标签（不自动发车，需玩家点击）
-        if (canRainbowPick || canMatchNow) {
+        // 仅在主动使用「万能车」道具时显示粉色变身标，平素无绿色自动/发车指引
+        if (canRainbowPick) {
           this.roundRect(ctx, cx - 28, y - 10, 56, 17, 8.5);
-          ctx.fillStyle = canRainbowPick ? '#db2777' : '#16a34a';
+          ctx.fillStyle = '#db2777';
           ctx.fill();
           ctx.fillStyle = '#ffffff';
           ctx.font = '700 10px Microsoft YaHei, sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(canRainbowPick ? '点变万能' : '点击发车', cx, y - 1.5);
+          ctx.fillText('点变万能', cx, y - 1.5);
         }
 
-        // 底部同色圆角剩余运输数量牌
         const numW = 36;
         const numH = 18;
         this.roundRect(ctx, cx - numW / 2, y + boxH - numH + 2, numW, numH, 7);
@@ -723,7 +965,6 @@ export class CanvasRenderer {
     ctx.strokeStyle = selMode === 'vip' ? '#f59e0b' : selMode === 'rainbow' ? '#ec4899' : '#cbd5e1';
     ctx.stroke();
 
-    // 淡色车位分隔线
     const cw = rect.w / src.cols;
     const ch = rect.h / src.rows;
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.26)';
@@ -768,16 +1009,11 @@ export class CanvasRenderer {
       const maxW = isHorizontal ? cw * fp * 0.96 : cw * 0.94;
       const maxH = isHorizontal ? ch * 1.04 : ch * fp * 0.96;
 
-      let rx = cx - maxW / 2;
-      let ry = cy - maxH / 2;
-      let rw = maxW;
-      let rh = maxH;
-
       if (v.state === 'InDispatch') {
-        rx = Math.min(...lotCar.footprint.map((f) => rect.x + f.col * cw));
-        ry = Math.min(...lotCar.footprint.map((f) => rect.y + f.row * ch));
-        rw = (isHorizontal ? fp : 1) * cw;
-        rh = (isHorizontal ? 1 : fp) * ch;
+        const rx = Math.min(...lotCar.footprint.map((f) => rect.x + f.col * cw));
+        const ry = Math.min(...lotCar.footprint.map((f) => rect.y + f.row * ch));
+        const rw = (isHorizontal ? fp : 1) * cw;
+        const rh = (isHorizontal ? 1 : fp) * ch;
 
         if (shake) {
           this.roundRect(ctx, rx + 2, ry + 2, rw - 4, rh - 4, 10);
@@ -796,7 +1032,6 @@ export class CanvasRenderer {
         });
       }
 
-      const img = this.assets.getCar(v.size, v.dir8, v.color);
       ctx.save();
       ctx.shadowColor =
         selMode === 'vip'
@@ -807,21 +1042,18 @@ export class CanvasRenderer {
       ctx.shadowBlur = selMode !== 'none' ? 9 : 5;
       ctx.shadowOffsetY = 3;
 
-      let drawW = maxW;
-      let drawH = maxH;
-      if (img) {
-        const ratio = Math.min(maxW / img.width, maxH / img.height);
-        drawW = img.width * ratio;
-        drawH = img.height * ratio;
-        ctx.drawImage(img, cx - drawW / 2, cy - drawH / 2, drawW, drawH);
-      } else {
-        this.roundRect(ctx, cx - maxW / 2, cy - maxH / 2, maxW, maxH, 8);
-        ctx.fillStyle = COLOR_HEX_MAP[v.color];
-        ctx.fill();
-      }
+      const { drawW, drawH } = this.drawCarSpriteOrFallback(
+        ctx,
+        v.size,
+        v.dir8,
+        v.color,
+        cx,
+        cy,
+        maxW,
+        maxH
+      );
       ctx.shadowColor = 'transparent';
 
-      // 在每辆车右下角贴边绘制精巧运输容量数字（4 / 8 / 12），绝不遮挡车顶白色方向箭头！
       if (v.state === 'InDispatch') {
         const badgeW = 20;
         const badgeH = 14;
@@ -843,7 +1075,6 @@ export class CanvasRenderer {
       ctx.restore();
     }
 
-    // 顶部图例胶囊（明确告知小车4/中车8/大车12）
     if (selMode !== 'none') {
       this.roundRect(ctx, 115, rect.y - 20, 520, 30, 15);
       ctx.fillStyle = selMode === 'vip' ? '#b45309' : '#be185d';
@@ -857,7 +1088,7 @@ export class CanvasRenderer {
       ctx.textBaseline = 'middle';
       ctx.fillText(
         selMode === 'vip'
-          ? '✨ VIP 提车：点击任意被挡车辆立即提走（只收最内圈或入 VIP 专位）'
+          ? '✨ VIP 提车：点击停车场任意车辆立即提走（只收临路前排或入 VIP 专位）'
           : '🌈 万能车变身：点击任意车辆升级为炫彩万能车，全色可收！',
         375,
         rect.y - 5
@@ -871,25 +1102,12 @@ export class CanvasRenderer {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('运输容量：小车 4 · 中车 8 · 大车 12', 375, rect.y - 5);
-
-      if (this.showTutorialHint && gc.getConfig().isTutorial) {
-        this.roundRect(ctx, 125, 482, 500, 34, 17);
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
-        ctx.fill();
-        ctx.lineWidth = 1.8;
-        ctx.strokeStyle = '#fde047';
-        ctx.stroke();
-        ctx.fillStyle = '#fde68a';
-        ctx.font = '700 14.5px Microsoft YaHei, sans-serif';
-        ctx.fillText('👆 点击外围无阻挡车辆出库；候车槽亮起时点车上轨', 375, 499);
-      }
     }
 
     ctx.restore();
   }
 
   private drawEffects(ctx: CanvasRenderingContext2D, gc: GameController): void {
-    // 飞果直接按内收直线飞向实时移动的车厢坐标（不向外圈抛飞！）
     for (const f of this.flyingFruits) {
       const t = Math.min(1, f.elapsed / f.duration);
       const liveTo = gc.getVehicle(f.vehicleId)?.worldPos ?? f.fallbackTo;
@@ -983,59 +1201,98 @@ export class CanvasRenderer {
 
     ctx.save();
 
-    // 左上角：设置齿轮 + 倍速开关
-    this.roundRect(ctx, 18, 14, 44, 44, 14);
+    // 1) 设置按钮 (x=16..58)
+    this.roundRect(ctx, 16, 14, 42, 44, 13);
     ctx.fillStyle = '#0ea5e9';
     ctx.fill();
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = '#ffffff';
     ctx.stroke();
     ctx.fillStyle = '#ffffff';
-    ctx.font = '700 22px Microsoft YaHei, sans-serif';
+    ctx.font = '700 21px Microsoft YaHei, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('⚙', 40, 36);
-    this.hitRegions.push({ id: 'btn_settings', kind: 'hud_settings', x: 18, y: 14, w: 44, h: 44 });
+    ctx.fillText('⚙', 37, 36);
+    this.hitRegions.push({ id: 'btn_settings', kind: 'hud_settings', x: 16, y: 14, w: 42, h: 44 });
 
-    this.roundRect(ctx, 70, 14, 54, 44, 14);
+    // 2) 倍速按钮 (x=64..108)
+    this.roundRect(ctx, 64, 14, 44, 44, 13);
     ctx.fillStyle = snap.speedScale > 1 ? '#ea580c' : '#475569';
     ctx.fill();
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = '#ffffff';
     ctx.stroke();
     ctx.fillStyle = '#ffffff';
-    ctx.font = '700 17px GameNum, sans-serif';
-    ctx.fillText(`×${snap.speedScale}`, 97, 37);
-    this.hitRegions.push({ id: 'btn_speed', kind: 'hud_speed', x: 70, y: 14, w: 54, h: 44 });
+    ctx.font = '700 16px GameNum, sans-serif';
+    ctx.fillText(`×${snap.speedScale}`, 86, 37);
+    this.hitRegions.push({ id: 'btn_speed', kind: 'hud_speed', x: 64, y: 14, w: 44, h: 44 });
 
-    // 左上 1:1 实时余量胶囊（剩余果蔬 与 剩余车辆数）
+    // 3) 1:1 余量胶囊 (x=114..248)
     const totalLeftCars =
       snap.remainingParkingCars + snap.parkedVehicles.length + snap.vipVehicles.length + snap.onTrackCount;
-    this.roundRect(ctx, 132, 14, 144, 44, 14);
+    this.roundRect(ctx, 114, 14, 134, 44, 13);
     ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
     ctx.fill();
     ctx.lineWidth = 2;
     ctx.strokeStyle = '#94a3b8';
     ctx.stroke();
     ctx.fillStyle = '#0f172a';
-    ctx.font = '700 13px Microsoft YaHei, sans-serif';
-    ctx.fillText(`🍎 ${snap.remainingTiles}  🚌 ${totalLeftCars}`, 204, 37);
+    ctx.font = '700 12.5px Microsoft YaHei, sans-serif';
+    ctx.fillText(`🍎 ${snap.remainingTiles}  🚌 ${totalLeftCars}`, 181, 37);
 
-    // 居中关卡牌
-    this.roundRect(ctx, 294, 12, 162, 46, 23);
+    // 4) 圆形 | 矩形 双模式分段切换胶囊 (x=254..416)
+    const segX = 254;
+    const segY = 14;
+    const segW = 162;
+    const segH = 44;
+    this.roundRect(ctx, segX, segY, segW, segH, 22);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.stroke();
+
+    const modes: Array<{ mode: BoardMode; label: string; rx: number }> = [
+      { mode: 'circular', label: '圆形', rx: segX + 4 },
+      { mode: 'rect', label: '矩形', rx: segX + segW / 2 + 1 },
+    ];
+    const halfW = segW / 2 - 5;
+    for (const item of modes) {
+      const active = snap.boardMode === item.mode;
+      if (active) {
+        this.roundRect(ctx, item.rx, segY + 4, halfW, segH - 8, 18);
+        ctx.fillStyle = '#0d9488';
+        ctx.fill();
+      }
+      ctx.fillStyle = active ? '#ffffff' : '#cbd5e1';
+      ctx.font = '700 15px Microsoft YaHei, sans-serif';
+      ctx.fillText(item.label, item.rx + halfW / 2, segY + segH / 2 + 0.5);
+      this.hitRegions.push({
+        id: `hud_mode_${item.mode}`,
+        kind: 'hud_mode',
+        x: item.rx,
+        y: segY,
+        w: halfW,
+        h: segH,
+        action: item.mode,
+      });
+    }
+
+    // 5) 关卡牌 (x=422..542)
+    this.roundRect(ctx, 422, 14, 120, 44, 22);
     ctx.fillStyle = '#334155';
     ctx.fill();
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = '#f8fafc';
     ctx.stroke();
     ctx.fillStyle = '#ffffff';
-    ctx.font = '700 22px Microsoft YaHei, sans-serif';
-    ctx.fillText(cfg.name, 375, 36);
+    ctx.font = '700 19px Microsoft YaHei, sans-serif';
+    ctx.fillText(cfg.name, 482, 36.5);
 
-    // 右侧钻石商店余额
-    const dmX = 562;
+    // 6) 右侧钻石商店余额 (x=548..734)
+    const dmX = 548;
     const dmY = 14;
-    const dmW = 168;
+    const dmW = 186;
     const dmH = 44;
     this.roundRect(ctx, dmX, dmY, dmW, dmH, 22);
     ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
@@ -1107,8 +1364,7 @@ export class CanvasRenderer {
       ctx.stroke();
 
       if (sp.type === 'Refresh') {
-        const redCar = this.assets.getCar('S', 'UR', 'red');
-        if (redCar) ctx.drawImage(redCar, bx + 36, btnY + 4, 76, 48);
+        this.drawCarSpriteOrFallback(ctx, 'S', 'UR', 'red', bx + 74, btnY + 28, 76, 48);
         ctx.font = '700 26px Microsoft YaHei, sans-serif';
         ctx.lineWidth = 3.5;
         ctx.strokeStyle = '#14532d';
@@ -1116,8 +1372,7 @@ export class CanvasRenderer {
         ctx.fillStyle = '#4ade80';
         ctx.fillText('⟳', bx + 46, btnY + 32);
       } else if (sp.type === 'VipRemove') {
-        const blueBus = this.assets.getCar('L', 'UL', 'blue');
-        if (blueBus) ctx.drawImage(blueBus, bx + 32, btnY + 2, 84, 50);
+        this.drawCarSpriteOrFallback(ctx, 'L', 'UL', 'blue', bx + 74, btnY + 27, 84, 50);
         ctx.font = '700 20px GameTitle, sans-serif';
         ctx.lineWidth = 4;
         ctx.strokeStyle = '#0f172a';
@@ -1136,8 +1391,7 @@ export class CanvasRenderer {
         ctx.fillStyle = '#38bdf8';
         ctx.fillText('⇄', bx + 50, btnY + 28);
       } else {
-        const rainbowCar = this.assets.getCar('M', 'UR', 'rainbow');
-        if (rainbowCar) ctx.drawImage(rainbowCar, bx + 34, btnY + 3, 80, 48);
+        this.drawCarSpriteOrFallback(ctx, 'M', 'UR', 'rainbow', bx + 74, btnY + 27, 80, 48);
         ctx.font = '700 18px Microsoft YaHei, sans-serif';
         ctx.fillStyle = '#fef08a';
         ctx.fillText('★', bx + 108, btnY + 20);
@@ -1201,6 +1455,7 @@ export class CanvasRenderer {
   ): void {
     const status = gc.getStatus();
     const snap = gc.buildSnapshot();
+    const cfg = gc.getConfig();
 
     if (this.activeModal.type !== 'none') {
       ctx.save();
@@ -1355,7 +1610,9 @@ export class CanvasRenderer {
     ctx.font = '700 32px Microsoft YaHei, sans-serif';
 
     if (status === 'Won') {
-      ctx.fillText(`🎉 第 ${snap.levelId} 关 完美通关！`, 375, 486);
+      const modeLabel = snap.boardMode === 'rect' ? '矩形模式' : '圆形模式';
+      const displayLv = snap.levelId >= 100 ? snap.levelId - 100 : snap.levelId;
+      ctx.fillText(`🎉 ${modeLabel} ${cfg.name} 完美通关！`, 375, 486);
       ctx.fillStyle = '#15803d';
       ctx.font = '700 20px Microsoft YaHei, sans-serif';
       ctx.fillText('果蔬 0 剩余 · 车辆 0 剩余（1:1 全部清空）', 375, 554);
@@ -1364,9 +1621,9 @@ export class CanvasRenderer {
       ctx.fillStyle = '#ea580c';
       ctx.font = '700 18px Microsoft YaHei, sans-serif';
       ctx.fillText(
-        snap.levelId === 1
+        displayLv === 1
           ? `即将自动进入第 2 关（难度飙升）... ${remainAuto}s`
-          : `即将自动进入第 ${snap.levelId + 1} 关... ${remainAuto}s`,
+          : `即将自动进入第 ${displayLv + 1} 关... ${remainAuto}s`,
         375,
         616
       );
