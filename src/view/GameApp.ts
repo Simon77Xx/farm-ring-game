@@ -7,11 +7,6 @@ import { AssetLoader } from './AssetLoader';
 import { CanvasRenderer, type ActiveModal } from './CanvasRenderer';
 import { SoundFX } from './SoundFX';
 
-/**
- * 视图与场景适配器：
- * - 自动闯关流转：第 1 关新手全清后自动倒计时进入第 2 关“难度飙升”；
- * - 串联候车槽看广告临时扩容、底部 3 道具首次转发/广告解锁、第 2/3 次消耗钻石、钻石商店充值。
- */
 export class GameApp {
   readonly host = new BrowserHostAdapter();
   readonly core = new GameController(this.host);
@@ -92,7 +87,7 @@ export class GameApp {
     this.core.loadLevel(cfg, policy ?? this.core.getCapacityPolicy());
     this.renderer.setTutorialHint(Boolean(cfg.isTutorial));
     if (levelId === 2) {
-      this.renderer.showLevelIntro('🔥 第 2 关 · 难度飙升！', '8 圈 9 色 240 颗果蔬 · 9×10 高密车阵', 2.4);
+      this.renderer.showLevelIntro('🔥 第 2 关 · 难度飙升！', '8 圈 9 色 272 颗果蔬 · 9×10 高密车阵', 2.4);
     } else if (levelId > 2) {
       this.renderer.showLevelIntro(`⚡ 第 ${levelId} 关`, '新一轮 1:1 高密挑战开始', 2.0);
     }
@@ -106,8 +101,7 @@ export class GameApp {
     if (this.core.getStatus() === 'Won' && this.winAutoTimer > 0) {
       this.winAutoTimer = Math.max(0, this.winAutoTimer - rawDt);
       if (this.winAutoTimer === 0) {
-        const nextId = this.core.getConfig().levelId + 1;
-        this.switchLevel(nextId);
+        this.switchLevel(this.core.getConfig().levelId + 1);
       }
     }
   }
@@ -150,7 +144,7 @@ export class GameApp {
     this.ctx.fillStyle = '#bef264';
     this.ctx.font = '700 28px Microsoft YaHei, sans-serif';
     this.ctx.textAlign = 'center';
-    this.ctx.fillText('正在加载官方果蔬与 3D 车模资源...', W / 2, H / 2 - 24);
+    this.ctx.fillText('正在加载 9 色果蔬与 3D 车模资源...', W / 2, H / 2 - 24);
     this.ctx.fillStyle = 'rgba(255,255,255,0.16)';
     this.ctx.fillRect(160, H / 2 + 12, 430, 18);
     this.ctx.fillStyle = '#84cc16';
@@ -173,27 +167,45 @@ export class GameApp {
 
     this.core.bus.subscribe('tileCollected', (ev) => {
       this.sound.playCollect(ev.combo);
-      this.renderer.spawnFlyFruit(ev.color, ev.fromPos, ev.toPos, ev.combo);
+      const b = this.core.getConfig().board;
+      this.renderer.spawnFlyFruit(
+        ev.color,
+        ev.fromPos,
+        ev.vehicleId,
+        ev.toPos,
+        ev.combo,
+        { x: b.centerX, y: b.centerY }
+      );
     }, isAlive);
 
     this.core.bus.subscribe('vehicleExitedFull', (ev) => {
       this.sound.playFullExit();
-      this.renderer.spawnBurst(ev.pos.x, ev.pos.y, '#facc15', 16);
-      this.renderer.spawnFloatText('满载出发!', ev.pos.x, ev.pos.y - 20, '#86efac', 24);
+      this.renderer.spawnBurst(ev.pos.x, ev.pos.y, '#facc15', 12);
+      this.renderer.spawnFloatText('满载出发!', ev.pos.x, ev.pos.y - 20, '#86efac', 22);
     }, isAlive);
 
-    this.core.bus.subscribe('vipVehicleEliminated', (ev) => {
+    this.core.bus.subscribe('vipVehicleActivated', (ev) => {
       this.sound.playFullExit();
-      this.renderer.spawnBurst(ev.fromPos.x, ev.fromPos.y, '#facc15', 22);
-      this.renderer.spawnFloatText('VIP 秒消!', ev.fromPos.x, ev.fromPos.y - 22, '#fef08a', 26);
-      for (const ft of ev.extractedTiles) {
-        this.renderer.spawnFlyFruit(ft.color, ft.fromPos, ev.fromPos, 4);
-      }
+      this.renderer.spawnBurst(ev.fromPos.x, ev.fromPos.y, '#f59e0b', 16);
+      this.renderer.spawnFloatText(
+        ev.directToTrack ? 'VIP 直出收果!' : '进入 VIP 专位!',
+        ev.fromPos.x,
+        ev.fromPos.y - 22,
+        '#fef08a',
+        22
+      );
+    }, isAlive);
+
+    this.core.bus.subscribe('rainbowVehicleActivated', (ev) => {
+      this.sound.playRainbow();
+      this.renderer.spawnBurst(ev.fromPos.x, ev.fromPos.y, '#f472b6', 18);
+      this.renderer.spawnFloatText('炫彩万能车!', ev.fromPos.x, ev.fromPos.y - 24, '#fbcfe8', 24);
     }, isAlive);
 
     this.core.bus.subscribe('boardSorted', () => {
       this.sound.playItem();
-      this.renderer.spawnBurst(375, 290, '#38bdf8', 22);
+      const b = this.core.getConfig().board;
+      this.renderer.spawnBurst(b.centerX, b.centerY - 40, '#38bdf8', 16);
     }, isAlive);
 
     this.core.bus.subscribe('refillPlanned', ({ plan }) => {
@@ -201,7 +213,7 @@ export class GameApp {
         plan.levelGen,
         plan.token,
         plan.moves,
-        0.30,
+        0.26,
         (gen, tok, taskId) => {
           this.core.onAnimTaskFinished(gen, tok, taskId);
         }
@@ -223,8 +235,8 @@ export class GameApp {
       if (ev.status === 'Won') {
         this.sound.playWin();
         this.winAutoTimer = 1.6;
-        this.renderer.spawnBurst(240, 320, '#facc15', 26);
-        this.renderer.spawnBurst(510, 320, '#4ade80', 26);
+        this.renderer.spawnBurst(240, 320, '#facc15', 22);
+        this.renderer.spawnBurst(510, 320, '#4ade80', 22);
       } else if (ev.status === 'Lost') {
         this.sound.playLose();
       }
@@ -289,11 +301,19 @@ export class GameApp {
             desc: '本关临时解锁额外候车槽 +1（进入下一关后恢复 5 槽）',
           });
           return true;
+        case 'vip_slot':
         case 'parking_slot':
           if (r.vehicleId !== undefined) {
             const res = this.core.clickParkedVehicle(r.vehicleId);
-            if (res.ok) this.sound.playDispatch();
-            else this.renderer.showBanner('当前轨道已满，请稍后再派车', 1.1);
+            if (res.ok) {
+              this.sound.playDispatch();
+            } else if (res.reason === 'no_matching_inner_fruit') {
+              this.sound.playBlocked();
+              this.renderer.showBanner('最内圈暂无同色果蔬，请等待补位或点「排序」', 1.3);
+            } else {
+              this.sound.playBlocked();
+              this.renderer.showBanner('当前轨道已满，请稍后再派车', 1.1);
+            }
           }
           return true;
         case 'dispatch_car':
@@ -304,17 +324,16 @@ export class GameApp {
               this.renderer.showBanner('候车槽已满！可看广告解锁右侧车位或使用道具', 1.4);
             } else if (!res.ok && res.reason === 'track_capacity_full') {
               this.sound.playBlocked();
-              this.renderer.showBanner('轨道车辆已满，请稍候', 1.1);
+              this.renderer.showBanner('轨道在途车辆已满，请稍候', 1.1);
             }
           }
           return true;
       }
     }
 
-    // 若在 VIP 选车态点击空白处，取消选车态
-    if (this.core.isVipSelecting()) {
-      this.core.setVipSelecting(false);
-      this.renderer.showBanner('已取消 VIP 选车', 1.0);
+    if (this.core.getSelectionMode() !== 'none') {
+      this.core.setSelectionMode('none');
+      this.renderer.showBanner('已取消选车模式', 1.0);
     }
     return false;
   }
@@ -387,7 +406,6 @@ export class GameApp {
           this.renderer.setActiveModal({ type: 'diamond_shop', fromLabel: buy.detail });
         }
       } else {
-        // 触发 1.1s 模拟激励广告/转发进度条
         m.watchingProgress = 0.02;
       }
       return;

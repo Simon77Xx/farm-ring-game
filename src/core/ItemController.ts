@@ -2,8 +2,9 @@ import type { DiamondPackage, ItemSlotState, ItemType, VehicleId } from './types
 
 export interface ItemExecContext {
   refreshParkingColors(): boolean;
-  eliminateVipVehicle(vehicleId: VehicleId): boolean;
+  activateVipVehicle(vehicleId: VehicleId): boolean;
   sortBoardFruits(): number;
+  activateRainbowVehicle(vehicleId: VehicleId): boolean;
 }
 
 export interface ItemExecResult {
@@ -53,14 +54,24 @@ export function createInitialItemStates(): Record<ItemType, ItemSlotState> {
       freeUnlockMethod: 'ad',
       diamondCost: ITEM_DIAMOND_COST,
     },
+    RainbowCar: {
+      type: 'RainbowCar',
+      displayName: '万能车',
+      usedInLevel: 0,
+      maxPerLevel: ITEM_MAX_PER_LEVEL,
+      charges: 0,
+      freeUnlockedInLevel: false,
+      freeUnlockMethod: 'ad',
+      diamondCost: ITEM_DIAMOND_COST,
+    },
   };
 }
 
 /**
- * 道具与商业化控制器：
- * - 三大道具：Refresh(刷新 · 转发免费1次)、VipRemove(VIP消除 · 看广告免费1次)、Sort(排序 · 看广告免费1次)；
- * - 每关每种道具限用 3 次 (0/3 -> 3/3)，切关自动重置本关已用次数与免费解锁机会；
- * - 同关第 2、3 次使用需消耗钻石 (60钻/次)，钻石不足时引导进入充值商店。
+ * 四大道具商业化控制器：
+ * - Refresh(刷新 · 首次转发免费)、VipRemove(VIP提车 · 首次看广告免费)、
+ *   Sort(排序 · 首次看广告免费)、RainbowCar(万能车变身 · 首次看广告免费)；
+ * - 每关每种道具限用 3 次 (0/3 -> 3/3)，切关自动重置，第 2/3 次消耗 60 💎。
  */
 export class ItemController {
   private states: Record<ItemType, ItemSlotState>;
@@ -71,6 +82,7 @@ export class ItemController {
         Refresh: { ...initial.Refresh },
         VipRemove: { ...initial.VipRemove },
         Sort: { ...initial.Sort },
+        RainbowCar: { ...(initial.RainbowCar ?? createInitialItemStates().RainbowCar) },
       };
     } else {
       this.states = createInitialItemStates();
@@ -82,6 +94,7 @@ export class ItemController {
       Refresh: { ...this.states.Refresh },
       VipRemove: { ...this.states.VipRemove },
       Sort: { ...this.states.Sort },
+      RainbowCar: { ...this.states.RainbowCar },
     };
   }
 
@@ -94,15 +107,10 @@ export class ItemController {
       Refresh: { ...next.Refresh },
       VipRemove: { ...next.VipRemove },
       Sort: { ...next.Sort },
+      RainbowCar: { ...(next.RainbowCar ?? createInitialItemStates().RainbowCar) },
     };
   }
 
-  hasRemainingAllowance(type: ItemType): boolean {
-    const s = this.states[type];
-    return s.usedInLevel + s.charges < s.maxPerLevel;
-  }
-
-  /** 通过本关首次免费方式（Refresh=转发，VipRemove/Sort=看广告）解锁 1 次 */
   grantFreeUnlock(type: ItemType): { ok: boolean; detail: string } {
     const s = this.states[type];
     if (s.usedInLevel + s.charges >= s.maxPerLevel) {
@@ -117,7 +125,6 @@ export class ItemController {
     return { ok: true, detail: `已通过${srcText}免费解锁「${s.displayName}」×1` };
   }
 
-  /** 消耗钻石购买 1 次道具使用权 */
   buyChargeWithDiamonds(
     type: ItemType,
     currentDiamonds: number
@@ -141,7 +148,7 @@ export class ItemController {
   consumeAndExecute(
     type: ItemType,
     ctx: ItemExecContext,
-    vipTargetVehicleId?: VehicleId
+    targetVehicleId?: VehicleId
   ): ItemExecResult {
     const s = this.states[type];
     if (s.usedInLevel >= s.maxPerLevel) {
@@ -160,21 +167,27 @@ export class ItemController {
     }
 
     if (type === 'VipRemove') {
-      if (vipTargetVehicleId === undefined) {
-        return { ok: false, detail: 'NEED_TARGET_VEHICLE' };
-      }
-      const ok = ctx.eliminateVipVehicle(vipTargetVehicleId);
-      if (!ok) return { ok: false, detail: '请选择停车场内待出库的车辆' };
+      if (targetVehicleId === undefined) return { ok: false, detail: 'NEED_TARGET_VEHICLE' };
+      const ok = ctx.activateVipVehicle(targetVehicleId);
+      if (!ok) return { ok: false, detail: '请选择停车场内待出库的车辆（或 VIP 车位未满）' };
       s.charges -= 1;
       s.usedInLevel += 1;
-      return { ok: true, detail: 'VIP 专车直消成功！已吸走对应果蔬并释放阻挡通道' };
+      return { ok: true, detail: 'VIP 特权提车成功！严格匹配最内圈或暂驻 VIP 专位' };
     }
 
-    // Sort
+    if (type === 'RainbowCar') {
+      if (targetVehicleId === undefined) return { ok: false, detail: 'NEED_TARGET_VEHICLE' };
+      const ok = ctx.activateRainbowVehicle(targetVehicleId);
+      if (!ok) return { ok: false, detail: '请选择停车场/候车槽中尚未变身的车辆' };
+      s.charges -= 1;
+      s.usedInLevel += 1;
+      return { ok: true, detail: '炫彩万能车已出发！可吸收最内圈任意颜色果蔬并自动配平' };
+    }
+
     const moved = ctx.sortBoardFruits();
     if (moved < 0) return { ok: false, detail: '当前无可排序果蔬' };
     s.charges -= 1;
     s.usedInLevel += 1;
-    return { ok: true, detail: '排序完成！已将同色匹配果蔬聚类排至最内圈' };
+    return { ok: true, detail: '排序完成！已将匹配果蔬聚类至最内圈，请点候车槽发车' };
   }
 }

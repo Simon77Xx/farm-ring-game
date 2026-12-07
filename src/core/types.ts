@@ -12,9 +12,9 @@ export type FruitColor =
   | 'purple'
   | 'pink'
   | 'cyan'
-  | 'peach';
+  | 'brown';
 
-export type VehicleColor = FruitColor;
+export type VehicleColor = FruitColor | 'rainbow';
 export type VehicleSize = 'S' | 'M' | 'L';
 export type Dir8 = 'U' | 'UR' | 'R' | 'DR' | 'D' | 'DL' | 'L' | 'UL';
 export type GridDir = 'U' | 'D' | 'L' | 'R';
@@ -32,8 +32,9 @@ export type TileState = 'Idle' | 'Moving' | 'Removed';
 export type GameStatus = 'Running' | 'Paused' | 'Won' | 'Lost';
 export type CapacityPolicy = 'Separate' | 'SharedTotal';
 export type AnimEndReason = 'Completed' | 'TimedOut' | 'Cancelled';
-export type ItemType = 'Refresh' | 'VipRemove' | 'Sort';
+export type ItemType = 'Refresh' | 'VipRemove' | 'Sort' | 'RainbowCar';
 export type UnlockMethod = 'share' | 'ad';
+export type SelectionMode = 'none' | 'vip' | 'rainbow';
 
 export interface Vec2 {
   x: number;
@@ -54,11 +55,8 @@ export interface CircularBoardConfig {
   ringRadii: number[];
   ringTileSizes: number[];
   tilesPerRing: number;
-  /** 闭合环兼容起始弧度；马蹄形开口环优先使用 arcStartDeg + arcSpanDeg */
   startAngleRad: number;
-  /** 马蹄形开口环起始角（角度制，屏幕坐标 +X=0°, +Y=90° 顺时针，默认 164°） */
   arcStartDeg?: number;
-  /** 马蹄形顺时针跨度角（角度制，默认 212°，即 164° 经顶部 270° 至 16°） */
   arcSpanDeg?: number;
 }
 
@@ -76,10 +74,9 @@ export interface CapacityConfig {
 }
 
 export interface ParkingGridCarConfig {
-  color: VehicleColor;
+  color: FruitColor;
   size: VehicleSize;
   dir: GridDir;
-  /** 车头所在格（含朝向反方向延伸 footprint 格） */
   row: number;
   col: number;
 }
@@ -114,9 +111,10 @@ export interface LevelConfig {
   name: string;
   subtitle: string;
   isTutorial?: boolean;
+  /** 可选：候车区 3 辆同色自动合车开关（默认关闭） */
+  enableThreeMerge?: boolean;
   colors: FruitColor[];
   board: CircularBoardConfig;
-  /** rings[k][slotIdx] = FruitColor | null */
   initialRings: (FruitColor | null)[][];
   vehicleSpecs: VehicleSpecConfig;
   capacity: CapacityConfig;
@@ -125,7 +123,7 @@ export interface LevelConfig {
   animTimeoutSec: number;
   dispatchMode: 'ParkingJam' | 'ColumnQueue';
   parkingGrid: ParkingGridConfig;
-  columnQueues?: { color: VehicleColor; size: VehicleSize }[][];
+  columnQueues?: { color: FruitColor; size: VehicleSize }[][];
 }
 
 export interface TileModel {
@@ -157,7 +155,7 @@ export interface VehicleModel {
   reservationId?: number;
   dir8: Dir8;
   worldPos: Vec2;
-  /** 满槽绕圈兜底计数（仅用于在满候车槽且彻底无匹配时识别死局，绝不销毁未满车） */
+  isVip?: boolean;
   stalledLoops?: number;
   collectedThisLoop?: number;
 }
@@ -198,6 +196,13 @@ export interface GameRuntimeSnapshot {
     size: VehicleSize;
     slot: number;
   }[];
+  vipVehicles: {
+    id: VehicleId;
+    color: VehicleColor;
+    remaining: number;
+    capacity: number;
+    size: VehicleSize;
+  }[];
   parkingSlotCount: number;
   parkingMaxSlots: number;
   onTrackCount: number;
@@ -207,7 +212,7 @@ export interface GameRuntimeSnapshot {
   canMakeProgress: boolean;
   speedScale: number;
   diamonds: number;
-  vipSelecting: boolean;
+  selectionMode: SelectionMode;
   itemStates: Record<ItemType, ItemSlotState>;
   comboCount: number;
 }
@@ -226,14 +231,10 @@ export interface EventMap {
     remainingAfter: number;
     combo: number;
   };
-  vehicleParked: { vehicleId: VehicleId; slotIndex: number };
+  vehicleParked: { vehicleId: VehicleId; slotIndex: number; isVip?: boolean };
   vehicleExitedFull: { vehicleId: VehicleId; color: VehicleColor; pos: Vec2 };
-  vipVehicleEliminated: {
-    vehicleId: VehicleId;
-    color: FruitColor;
-    fromPos: Vec2;
-    extractedTiles: { color: FruitColor; fromPos: Vec2 }[];
-  };
+  vipVehicleActivated: { vehicleId: VehicleId; color: VehicleColor; fromPos: Vec2; directToTrack: boolean };
+  rainbowVehicleActivated: { vehicleId: VehicleId; fromPos: Vec2; directToTrack: boolean };
   boardSorted: { movedCount: number };
   refillPlanned: { plan: RefillPlan };
   animGroupClosed: { levelGen: number; token: AnimToken; reason: AnimEndReason; unlockedTileIds: TileId[] };

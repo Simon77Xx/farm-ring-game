@@ -7,10 +7,10 @@ import type {
   TileModel,
   TileMoveStep,
   Vec2,
+  VehicleColor,
 } from './types';
 
 export interface IRefillStrategy {
-  /** 计算本轮补位计划，并在逻辑层立即落位并加 Moving 锁 */
   buildAndApplyPlan(
     board: BoardModel,
     lockGuard: AnimLockGuard,
@@ -21,9 +21,8 @@ export interface IRefillStrategy {
 
 /**
  * 多层同心环 / Ω 马蹄形开口环棋盘唯一数据源：
- * - 支持全圆环与马蹄形开口环（通过 arcStartDeg / arcSpanDeg 配置）；
- * - 维护 rings[ringIdx][slotIdx] -> TileId | null 与精确极坐标计算；
- * - 提供“排序”道具的保总量聚类重排与“VIP消除”的同色抽取能力。
+ * - 严格内圈铁律：只允许消除第 0 圈（最内圈）且状态为 Idle 的果蔬；
+ * - 支持排序聚类与万能车外圈 1:1 色差静态配平。
  */
 export class BoardModel {
   readonly config: CircularBoardConfig;
@@ -138,7 +137,6 @@ export class BoardModel {
     return n;
   }
 
-  /** 分色统计当前场上未移除的所有果蔬 */
   countRemainingByColor(): Record<FruitColor, number> {
     const counts = {} as Record<FruitColor, number>;
     for (const t of this.tiles.values()) {
@@ -160,69 +158,90 @@ export class BoardModel {
     return Array.from(set);
   }
 
-  countInnerRingColor(color: FruitColor): number {
+  countInnerRingColor(color: VehicleColor): number {
     const row = this.rings[0];
     if (!row) return 0;
     let cnt = 0;
     for (let i = 0; i < row.length; i++) {
       const t = this.getTileAt(0, i);
-      if (t && t.state === 'Idle' && t.color === color) cnt++;
+      if (t && t.state === 'Idle' && (color === 'rainbow' || t.color === color)) cnt++;
     }
     return cnt;
   }
 
-  hasInnerRingColor(color: FruitColor, includeMoving = false): boolean {
+  hasInnerRingColor(color: VehicleColor, includeMoving = false): boolean {
     const row = this.rings[0];
     if (!row) return false;
     for (let i = 0; i < row.length; i++) {
       const t = this.getTileAt(0, i);
       if (!t || t.state === 'Removed') continue;
       if (!includeMoving && t.state !== 'Idle') continue;
-      if (t.color === color) return true;
+      if (color === 'rainbow' || t.color === color) return true;
     }
     return false;
   }
 
+  /**
+   * 严格最内圈消除守卫：
+   * 绝不允许隔空消除第 1~K-1 圈外圈果蔬，必须是 ring === 0 && Idle 才可消！
+   */
   removeTile(id: TileId): TileModel | null {
     const t = this.tiles.get(id);
-    if (!t || t.state !== 'Idle') return null;
+    if (!t || t.state !== 'Idle' || t.ring !== 0) return null;
     t.state = 'Removed';
     t.lockToken = 0;
-    if (this.rings[t.ring]?.[t.slot] === id) {
-      this.rings[t.ring][t.slot] = null;
+    if (this.rings[0]?.[t.slot] === id) {
+      this.rings[0][t.slot] = null;
     }
     return t;
   }
 
   /**
-   * 供 VIP 消除道具使用：按由内向外（优先最内圈或由外而内？从最内圈暴露处或外圈同步抽取指定数量同色果蔬），
-   * 严格保持“剩余果蔬 === 剩余车辆总容量”的 1:1 守恒关系。
+   * 万能车吸收异色果蔬后在外圈执行严格 1:1 供需配平：
+   * - 当刚从第 0 圈吸走 1 颗 `collectedColor` 导致 `boardCount[collectedColor] < pureVehicleDemand[collectedColor]` 时，
+   *   从最外圈 (ring = K-1 -> 0) 找到 1 颗当前处于富余状态 (`boardCount[e] > pureVehicleDemand[e]`) 的果蔬，
+   *   将其颜色静默替换为 `collectedColor`，确保任意时刻每种纯色均满足 Fruits[c] >= PureDemand[c]！
    */
-  extractMatchingFruitsAnywhere(color: FruitColor, count: number): TileModel[] {
-    const removed: TileModel[] = [];
-    if (count <= 0) return removed;
+  rebalanceForRainbowCollection(
+    collectedColor: FruitColor,
+    pureVehicleDemandByColor: Partial<Record<FruitColor, number>>
+  ): boolean {
+    const boardCounts = this.countRemainingByColor();
+    const remainCollected = boardCounts[collectedColor] ?? 0;
+    const demandCollected = pureVehicleDemandByColor[collectedColor] ?? 0;
+    if (remainCollected >= demandCollected) {
+      return false; // collectedColor 本身就在富余额度内，无需替换
+    }
+
+    // 找出所有当前在棋盘上处于富余状态的颜色集合
+    const excessColors = new Set<FruitColor>();
+    for (const [cStr, cnt] of Object.entries(boardCounts)) {
+      const c = cStr as FruitColor;
+      const dem = pureVehicleDemandByColor[c] ?? 0;
+      if (cnt > dem) excessColors.add(c);
+    }
+    if (excessColors.size === 0) return false;
+
     const K = this.rings.length;
     const N = this.config.tilesPerRing;
-    // 先取内圈匹配项，不足时继续往外圈逐层提取，保证吸完立即流畅补位
-    for (let k = 0; k < K && removed.length < count; k++) {
-      for (let i = 0; i < N && removed.length < count; i++) {
-        const t = this.getTileAt(k, i);
-        if (!t || t.state === 'Removed' || t.color !== color) continue;
-        t.state = 'Removed';
-        t.lockToken = 0;
-        this.rings[k][i] = null;
-        removed.push(t);
+    // 优先在最外圈未暴露处（先 Idle，若无再含 Moving）替换
+    for (const preferIdleOnly of [true, false]) {
+      for (let k = K - 1; k >= 0; k--) {
+        for (let i = 0; i < N; i++) {
+          const t = this.getTileAt(k, i);
+          if (!t || t.state === 'Removed') continue;
+          if (preferIdleOnly && t.state !== 'Idle') continue;
+          if (excessColors.has(t.color)) {
+            t.color = collectedColor;
+            return true;
+          }
+        }
       }
     }
-    return removed;
+    return false;
   }
 
-  /**
-   * 排序道具核心算法（严格守恒：不增删任何一颗果蔬、不改变任何颜色总数量）：
-   * - 按 priorityColors 优先级对所有现存果蔬颜色排序成簇；
-   * - 自内圈 (ring=0) 向外圈 (ring=K-1) 填回当前已有果蔬占用的物理槽位，
-   *   使候车槽/可出库车辆所需的同色果蔬立即聚集到最内圈触发连收！
-   */
+  /** 排序道具核心算法：严格保持果蔬总数与各色颗数不变，仅将优先匹配色聚入最内圈 */
   sortFruitsForPriority(priorityColors: FruitColor[]): number {
     const occupiedSlots: { ring: number; slot: number; tile: TileModel }[] = [];
     const K = this.rings.length;
@@ -231,7 +250,6 @@ export class BoardModel {
       for (let i = 0; i < N; i++) {
         const t = this.getTileAt(k, i);
         if (t && t.state !== 'Removed') {
-          // 若此前处于 Moving 瞬态，先归拢解锁以保持逻辑整洁一致
           t.state = 'Idle';
           t.lockToken = 0;
           occupiedSlots.push({ ring: k, slot: i, tile: t });
@@ -240,7 +258,6 @@ export class BoardModel {
     }
     if (occupiedSlots.length <= 1) return 0;
 
-    // 统计各色现存实体并按优先级排序
     const prioRank = new Map<FruitColor, number>();
     priorityColors.forEach((c, idx) => {
       if (!prioRank.has(c)) prioRank.set(c, idx);
@@ -308,10 +325,10 @@ export class BoardModel {
 }
 
 /**
- * 严格“近圈优先”补位策略：
- * - 自内向外 (k = 0 .. K-2) 扫描空位，优先从紧邻外圈 k+1 抽取；
- * - 闭合环使用圆周角距，马蹄开口环使用线性下标角距（绝不跨底部开口硬跳）；
- * - 仅当整层紧邻外圈耗尽后，才依次向更外层跨越。
+ * 严格“近圈逐层耗尽优先”补位策略：
+ * - 自内向外 (k = 0 .. K-2) 扫描空位，优先从紧邻外圈 donorRing = k + 1 查找 Idle 果蔬；
+ * - 【关键防越层铁律】：只要紧邻外圈 donorRing 仍有任何残留果蔬（包括尚在 Moving 锁定中的果蔬），
+ *   绝不允许跳过 donorRing 去更外层 donorRing + 1 抓果，必须等待整层耗尽后才逐层向内递补！
  */
 export class RingNearFirstRefillStrategy implements IRefillStrategy {
   buildAndApplyPlan(
@@ -390,6 +407,11 @@ export class RingNearFirstRefillStrategy implements IRefillStrategy {
             work[donorRing][donorSlot] = null;
             work[k][slot] = tid;
             anyMoved = true;
+            break;
+          }
+          // 若当前外层还有 Moving 中的果蔬未落定，严格禁止越层去更外圈抓取！
+          const ringHasAnyRemaining = work[donorRing].some((id) => id !== null);
+          if (ringHasAnyRemaining) {
             break;
           }
         }

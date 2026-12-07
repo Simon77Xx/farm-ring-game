@@ -4,7 +4,6 @@ import type {
   GridDir,
   ParkingGridConfig,
   Vec2,
-  VehicleColor,
   VehicleId,
   VehicleSize,
   VehicleSpecConfig,
@@ -24,7 +23,7 @@ export interface GridCell {
 
 export interface ParkingLotCar {
   vehicleId: VehicleId;
-  color: VehicleColor;
+  color: FruitColor;
   size: VehicleSize;
   dir: GridDir;
   headRow: number;
@@ -43,11 +42,9 @@ export interface IDispatchSource {
   reserveExit(vehicleId: VehicleId): boolean;
   commitTailCleared(vehicleId: VehicleId): boolean;
   rollbackExit(vehicleId: VehicleId): boolean;
-  /** VIP 消除专用：无视前方阻挡直接移除车辆占格 */
   forceRemoveCar(vehicleId: VehicleId): boolean;
   countDispatchable(): number;
-  /** 刷新道具：同尺寸内重排颜色（严格保持各色总容量 1:1 守恒），优先把匹配内圈颜色换到无阻挡车上 */
-  shuffleSameSizeColors(rng: () => number, priorityColors?: FruitColor[]): Map<VehicleId, VehicleColor>;
+  shuffleSameSizeColors(rng: () => number, priorityColors?: FruitColor[]): Map<VehicleId, FruitColor>;
   getCarWorldCenter(car: ParkingLotCar, rect: { x: number; y: number; w: number; h: number }): Vec2;
   serialize(): unknown;
   restore(data: unknown): void;
@@ -76,7 +73,7 @@ export class ParkingJamSource implements IDispatchSource {
   constructor(
     cfg: ParkingGridConfig,
     specs: VehicleSpecConfig,
-    allocateVehicle: (color: VehicleColor, size: VehicleSize, dir: GridDir) => VehicleId
+    allocateVehicle: (color: FruitColor, size: VehicleSize, dir: GridDir) => VehicleId
   ) {
     this.rows = cfg.rows;
     this.cols = cfg.cols;
@@ -221,14 +218,10 @@ export class ParkingJamSource implements IDispatchSource {
     return cnt;
   }
 
-  /**
-   * 严格 1:1 容量守恒洗色：只在相同 size（S 对 S、M 对 M、L 对 L）内互换颜色！
-   * 保证刷新后每种颜色的剩余车辆总容量纹丝不动，同时尽量把匹配内圈颜色换到无阻挡车上。
-   */
-  shuffleSameSizeColors(rng: () => number, priorityColors?: FruitColor[]): Map<VehicleId, VehicleColor> {
-    const updated = new Map<VehicleId, VehicleColor>();
+  shuffleSameSizeColors(rng: () => number, priorityColors?: FruitColor[]): Map<VehicleId, FruitColor> {
+    const updated = new Map<VehicleId, FruitColor>();
     const dummyRect = { x: 0, y: 0, w: this.cols * 50, h: this.rows * 50 };
-    const prioSet = new Set<VehicleColor>(priorityColors ?? []);
+    const prioSet = new Set<FruitColor>(priorityColors ?? []);
 
     for (const sz of ['S', 'M', 'L'] as const) {
       const group = Array.from(this.cars.values()).filter(
@@ -296,8 +289,8 @@ export class ColumnQueueSource implements IDispatchSource {
   private queues: ParkingLotCar[][];
 
   constructor(
-    columnQueues: { color: VehicleColor; size: VehicleSize }[][],
-    allocateVehicle: (color: VehicleColor, size: VehicleSize, dir: GridDir) => VehicleId
+    columnQueues: { color: FruitColor; size: VehicleSize }[][],
+    allocateVehicle: (color: FruitColor, size: VehicleSize, dir: GridDir) => VehicleId
   ) {
     this.cols = columnQueues.length;
     this.queues = columnQueues.map((colList, colIdx) =>
@@ -416,8 +409,8 @@ export class ColumnQueueSource implements IDispatchSource {
     return n;
   }
 
-  shuffleSameSizeColors(rng: () => number): Map<VehicleId, VehicleColor> {
-    const map = new Map<VehicleId, VehicleColor>();
+  shuffleSameSizeColors(rng: () => number): Map<VehicleId, FruitColor> {
+    const map = new Map<VehicleId, FruitColor>();
     for (const sz of ['S', 'M', 'L'] as const) {
       const all = this.queues.flat().filter((c) => !c.reservedExiting && c.size === sz);
       const pool = all.map((c) => c.color);
