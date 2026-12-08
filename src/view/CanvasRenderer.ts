@@ -310,12 +310,11 @@ export class CanvasRenderer {
       this.drawRectStacksLayer(ctx, gc);
       this.drawOnTrackVehicles(ctx, gc);
       this.drawRectTunnelCaps(ctx, gc);
-      this.drawSideStatusCard(ctx, gc, true);
+      this.drawRectOnTrackCard(ctx, gc);
     } else {
       this.drawCircularTrackLayer(ctx, gc);
       this.drawCircularBoardLayer(ctx, gc);
       this.drawOnTrackVehicles(ctx, gc);
-      this.drawSideStatusCard(ctx, gc, false);
     }
     this.drawVipDock(ctx, gc);
     this.drawParkingSlots(ctx, gc);
@@ -354,13 +353,13 @@ export class CanvasRenderer {
     const grad = ctx.createLinearGradient(0, 0, 0, H);
     if (isRect) {
       grad.addColorStop(0, '#2c7744');
-      grad.addColorStop(0.41, '#3b9056');
-      grad.addColorStop(0.44, '#d6dee8');
+      grad.addColorStop(0.55, '#3b9056');
+      grad.addColorStop(0.57, '#d6dee8');
       grad.addColorStop(1, '#c8d3df');
     } else {
       grad.addColorStop(0, '#cfe8d5');
-      grad.addColorStop(0.42, '#e2efe5');
-      grad.addColorStop(0.45, '#d6dee8');
+      grad.addColorStop(0.55, '#e2efe5');
+      grad.addColorStop(0.57, '#d6dee8');
       grad.addColorStop(1, '#c8d3df');
     }
     ctx.fillStyle = grad;
@@ -372,10 +371,10 @@ export class CanvasRenderer {
     for (let x = 25; x < W; x += 38) {
       ctx.beginPath();
       ctx.moveTo(x, 0);
-      ctx.lineTo(x, 535);
+      ctx.lineTo(x, 738);
       ctx.stroke();
     }
-    for (let y = 30; y < 535; y += 38) {
+    for (let y = 30; y < 738; y += 38) {
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(W, y);
@@ -684,13 +683,13 @@ export class CanvasRenderer {
     }
   }
 
-  /** 右侧大字状态卡（矩形显示 在轨 + 入口储备；圆形显示 外圈储备） */
-  private drawSideStatusCard(ctx: CanvasRenderingContext2D, gc: GameController, isRect: boolean): void {
+  /** 矩形模式右侧对称状态卡（仅显示在轨车辆，不暴露待补储备提示） */
+  private drawRectOnTrackCard(ctx: CanvasRenderingContext2D, gc: GameController): void {
     const snap = gc.buildSnapshot();
-    const x = 644;
-    const y = isRect ? 404 : 434;
-    const w = 98;
-    const h = isRect ? 114 : 84;
+    const x = 652;
+    const y = 640;
+    const w = 92;
+    const h = 86;
 
     ctx.save();
     this.roundRect(ctx, x, y, w, h, 14);
@@ -701,44 +700,18 @@ export class CanvasRenderer {
     ctx.fill();
     ctx.shadowColor = 'transparent';
     ctx.lineWidth = 2.5;
-    ctx.strokeStyle = isRect && snap.onTrackCount >= snap.maxOnTrack ? '#ef4444' : '#64748b';
+    ctx.strokeStyle = snap.onTrackCount >= snap.maxOnTrack ? '#ef4444' : '#64748b';
     ctx.stroke();
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#475569';
+    ctx.font = '700 14px Microsoft YaHei, sans-serif';
+    ctx.fillText('在轨车辆', x + w / 2, y + 24);
 
-    if (isRect) {
-      ctx.fillStyle = '#475569';
-      ctx.font = '700 13.5px Microsoft YaHei, sans-serif';
-      ctx.fillText('在轨车辆', x + w / 2, y + 18);
-
-      ctx.fillStyle = snap.onTrackCount >= snap.maxOnTrack ? '#dc2626' : '#0f172a';
-      ctx.font = '700 24px GameNum, sans-serif';
-      ctx.fillText(`${snap.onTrackCount}/${snap.maxOnTrack}`, x + w / 2, y + 43);
-
-      ctx.strokeStyle = '#cbd5e1';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(x + 10, y + 63);
-      ctx.lineTo(x + w - 10, y + 63);
-      ctx.stroke();
-
-      ctx.fillStyle = '#92400e';
-      ctx.font = '700 13px Microsoft YaHei, sans-serif';
-      ctx.fillText('▶ 待补储备', x + w / 2, y + 79);
-
-      ctx.fillStyle = '#b45309';
-      ctx.font = '700 20px GameNum, sans-serif';
-      ctx.fillText(String(snap.reserveTiles), x + w / 2, y + 100);
-    } else {
-      ctx.fillStyle = '#166534';
-      ctx.font = '700 13.5px Microsoft YaHei, sans-serif';
-      ctx.fillText('外圈待补', x + w / 2, y + 24);
-
-      ctx.fillStyle = snap.reserveTiles > 0 ? '#15803d' : '#64748b';
-      ctx.font = '700 24px GameNum, sans-serif';
-      ctx.fillText(String(snap.reserveTiles), x + w / 2, y + 56);
-    }
+    ctx.fillStyle = snap.onTrackCount >= snap.maxOnTrack ? '#dc2626' : '#0f172a';
+    ctx.font = '700 26px GameNum, sans-serif';
+    ctx.fillText(`${snap.onTrackCount}/${snap.maxOnTrack}`, x + w / 2, y + 58);
     ctx.restore();
   }
 
@@ -773,17 +746,15 @@ export class CanvasRenderer {
   }
 
   /**
-   * 矩形模式 2.5D 多层不同色立体果蔬柱渲染：
-   * - 按 row 自上而下 -> 同格从最底层 z=0 到最顶层 z=height-1 严格画家顺序绘制；
-   * - 下层边缘露出实际下层颜色并带轻微立体压暗，顶层明亮高光，并标示清晰层高角标（×2 / ×3 / ×4）；
-   * - 消除顶层后，下层果蔬带垂直重力回弹动画清晰落定露出新颜色！
+   * 矩形模式 2.5D 高层立体堆叠果蔬柱渲染：
+   * - 无杂乱数字贴纸，依靠充足的垂直层高步距 (13.5~16px)、逐层由暗到亮光照梯度与层间接触阴影，
+   *   让 2~4 层不同颜色的完整果蔬高塔自然拔地而起、一眼分辨每层色彩与层高！
    */
   private drawRectStacksLayer(ctx: CanvasRenderingContext2D, gc: GameController): void {
     const board = gc.getBoard();
     if (!(board instanceof RectBoardModel)) return;
     const cfg = board.config;
 
-    // 收集所有非空格位，按地面 Y 坐标从上到下排序（前排遮挡后排顶部，符合 2.5D 透视）
     const cells: Array<{ laneIndex: number; depth: number; basePos: Vec2; ids: readonly number[] }> = [];
     for (let li = 0; li < cfg.lanes.length; li++) {
       const lc = cfg.lanes[li];
@@ -797,24 +768,21 @@ export class CanvasRenderer {
 
     for (const cell of cells) {
       const h = cell.ids.length;
-      // 底层接触大阴影（越高的柱子阴影略深）
+      // 底层立体接触投影（越高柱投影越深越宽）
       ctx.save();
-      ctx.fillStyle = `rgba(15, 23, 42, ${Math.min(0.32, 0.16 + h * 0.04)})`;
+      ctx.fillStyle = `rgba(15, 23, 42, ${Math.min(0.36, 0.16 + h * 0.05)})`;
       ctx.beginPath();
       ctx.ellipse(
         cell.basePos.x,
-        cell.basePos.y + cfg.tileSize * 0.42,
-        cfg.tileSize * 0.46,
-        cfg.tileSize * 0.19,
+        cell.basePos.y + cfg.tileSize * 0.44,
+        cfg.tileSize * (0.44 + Math.min(0.08, h * 0.018)),
+        cfg.tileSize * 0.20,
         0,
         0,
         Math.PI * 2
       );
       ctx.fill();
       ctx.restore();
-
-      let topDrawPos: Vec2 | null = null;
-      let topDrawSize = cfg.tileSize;
 
       for (let z = 0; z < h; z++) {
         const tile = board.getTileById(cell.ids[z]);
@@ -826,9 +794,18 @@ export class CanvasRenderer {
         const isTop = z === h - 1;
 
         ctx.save();
-        // 下层轻微透视暗度区分，让每一层不同颜色边界肉眼立即可辨
+        // 层间轻柔和投影，强化上面一颗压在下面一颗上的真·3D 叠摞立体感
+        if (z > 0) {
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.24)';
+          ctx.beginPath();
+          ctx.ellipse(pos.x, pos.y + sz * 0.38, sz * 0.43, sz * 0.14, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // 自底向上亮度递增（底层 0.80 -> 顶层 1.00），层次立现、色彩清澈
+        const bright = h > 1 ? 0.80 + (0.20 * z) / (h - 1) : 1;
         if (!isTop) {
-          ctx.filter = 'brightness(0.84)';
+          ctx.filter = `brightness(${bright.toFixed(2)})`;
         }
         const img = this.assets.getFruit(tile.color);
         if (img) {
@@ -839,40 +816,6 @@ export class CanvasRenderer {
           ctx.arc(pos.x, pos.y, sz * 0.44, 0, Math.PI * 2);
           ctx.fill();
         }
-        // 层间细轮廓增强立体堆叠感
-        if (!isTop) {
-          ctx.filter = 'none';
-          ctx.strokeStyle = 'rgba(15, 23, 42, 0.25)';
-          ctx.lineWidth = 1;
-          this.roundRect(ctx, pos.x - sz * 0.44, pos.y - sz * 0.44, sz * 0.88, sz * 0.88, 8);
-          ctx.stroke();
-        }
-        ctx.restore();
-
-        if (isTop) {
-          topDrawPos = pos;
-          topDrawSize = sz;
-        }
-      }
-
-      // 层高 >= 2 时在顶层果蔬右下角绘制清晰小圆标（如 "4" / "2"），直观提示还堆了多少层！
-      if (h >= 2 && topDrawPos) {
-        const bx = topDrawPos.x + topDrawSize * 0.34;
-        const by = topDrawPos.y + topDrawSize * 0.30;
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(bx, by, 9.5, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
-        ctx.fill();
-        ctx.lineWidth = 1.6;
-        ctx.strokeStyle = '#ffffff';
-        ctx.stroke();
-
-        ctx.fillStyle = '#fef08a';
-        ctx.font = '700 12px GameNum, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(String(h), bx, by + 0.5);
         ctx.restore();
       }
     }
@@ -941,15 +884,16 @@ export class CanvasRenderer {
   }
 
   /**
-   * 独立 VIP 专属车位（放大字号与数字牌，无绿色发车指引）
+   * 独立 VIP 专属车位（位于上方果蔬区左下空位，与矩形右侧在轨卡完全平齐对称）
    */
   private drawVipDock(ctx: CanvasRenderingContext2D, gc: GameController): void {
     const vipIds = gc.getVipSlotIds();
     const selMode = gc.getSelectionMode();
-    const dockX = 8;
-    const dockY = 434;
-    const dockW = 98;
-    const dockH = 84;
+    const isRect = gc.getMode() === 'rect';
+    const dockX = 6;
+    const dockY = isRect ? 640 : 656;
+    const dockW = isRect ? 92 : 82;
+    const dockH = isRect ? 86 : 74;
 
     ctx.save();
     this.roundRect(ctx, dockX, dockY, dockW, dockH, 14);
@@ -962,15 +906,15 @@ export class CanvasRenderer {
     ctx.setLineDash([]);
 
     ctx.fillStyle = '#b45309';
-    ctx.font = '700 13.5px Microsoft YaHei, sans-serif';
+    ctx.font = '700 13px Microsoft YaHei, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(vipIds.length > 0 ? `VIP (${vipIds.length})` : 'VIP 专位', dockX + dockW / 2, dockY + 15);
 
     if (vipIds.length === 0) {
       ctx.fillStyle = '#92400e';
-      ctx.font = '700 12.5px Microsoft YaHei, sans-serif';
-      ctx.fillText('空位待命', dockX + dockW / 2, dockY + 50);
+      ctx.font = '700 12px Microsoft YaHei, sans-serif';
+      ctx.fillText('空位待命', dockX + dockW / 2, dockY + (isRect ? 50 : 46));
       ctx.restore();
       return;
     }
@@ -979,25 +923,25 @@ export class CanvasRenderer {
     const v = gc.getVehicle(frontVid);
     if (v && v.state === 'Parked') {
       let cx = dockX + dockW / 2;
-      const cy = dockY + 45;
+      const cy = dockY + (isRect ? 45 : 41);
       const shake = this.shakes.get(v.id);
       if (shake) {
         const p = shake.elapsed / shake.duration;
         cx += Math.sin(p * Math.PI * 4) * (1 - p) * 6;
       }
 
-      this.drawCarFit(ctx, v.size, 'U', v.color, cx, cy, 52, 38);
+      this.drawCarFit(ctx, v.size, 'U', v.color, cx, cy, isRect ? 52 : 46, isRect ? 38 : 32);
 
       // 放大 VIP 车辆数字牌
-      this.roundRect(ctx, cx - 19, dockY + dockH - 21, 38, 21, 8);
+      this.roundRect(ctx, cx - 18, dockY + dockH - 20, 36, 20, 8);
       ctx.fillStyle = COLOR_HEX_MAP[v.color];
       ctx.fill();
       ctx.lineWidth = 2;
       ctx.strokeStyle = '#ffffff';
       ctx.stroke();
       ctx.fillStyle = '#ffffff';
-      ctx.font = '700 15px GameNum, sans-serif';
-      ctx.fillText(String(v.remaining), cx, dockY + dockH - 10.5);
+      ctx.font = '700 14.5px GameNum, sans-serif';
+      ctx.fillText(String(v.remaining), cx, dockY + dockH - 10);
 
       if (selMode === 'rainbow' && v.color !== 'rainbow') {
         this.roundRect(ctx, cx - 34, dockY - 14, 68, 20, 10);
@@ -1031,7 +975,7 @@ export class CanvasRenderer {
     const totalW = rects.parkingSlotsWidth;
     const gap = 8;
     const boxW = (totalW - gap * (maxSlots - 1)) / maxSlots;
-    const boxH = 74;
+    const boxH = 66;
     const startX = (CanvasRenderer.LOGICAL_W - (boxW * maxSlots + gap * (maxSlots - 1))) / 2;
     const y = rects.parkingSlotsY - boxH / 2;
 
@@ -1252,15 +1196,15 @@ export class CanvasRenderer {
       const { drawW, drawH } = this.drawCarFit(ctx, v.size, v.dir8, v.color, cx, cy, maxW, maxH);
       ctx.shadowColor = 'transparent';
 
-      // 大号高清车辆数字徽章（28~34 × 22px，16px 加粗纯白数字 + 2px 亮白描边，不挡车顶大箭头！）
+      // 大号高清车辆数字徽章（26~32 × 20px，15px 加粗纯白数字 + 2px 亮白描边，不挡车顶大箭头）
       if (v.state === 'InDispatch') {
         const isTwoDigit = v.remaining >= 10;
-        const badgeW = isTwoDigit ? 34 : 28;
-        const badgeH = 22;
+        const badgeW = isTwoDigit ? 32 : 26;
+        const badgeH = 20;
         const bx = Math.min(rx + rw - badgeW - 1, cx + drawW * 0.50 - badgeW + 2);
         const by = Math.min(ry + rh - badgeH - 1, cy + drawH * 0.50 - badgeH + 2);
 
-        this.roundRect(ctx, bx, by, badgeW, badgeH, 9);
+        this.roundRect(ctx, bx, by, badgeW, badgeH, 8);
         ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
         ctx.fill();
         ctx.lineWidth = 2;
@@ -1268,7 +1212,7 @@ export class CanvasRenderer {
         ctx.stroke();
 
         ctx.fillStyle = '#ffffff';
-        ctx.font = '700 16px GameNum, sans-serif';
+        ctx.font = '700 15px GameNum, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(String(v.remaining), bx + badgeW / 2, by + badgeH / 2 + 0.5);
@@ -1356,7 +1300,7 @@ export class CanvasRenderer {
       const alpha = Math.min(1, this.bannerTimer * 2.5);
       ctx.save();
       ctx.globalAlpha = alpha;
-      this.roundRect(ctx, 115, 492, 520, 38, 19);
+      this.roundRect(ctx, 115, 694, 520, 38, 19);
       ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
       ctx.fill();
       ctx.lineWidth = 2.2;
@@ -1366,7 +1310,7 @@ export class CanvasRenderer {
       ctx.font = '700 17px Microsoft YaHei, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(this.bannerText, 375, 511);
+      ctx.fillText(this.bannerText, 375, 713);
       ctx.restore();
     }
 
@@ -1374,8 +1318,8 @@ export class CanvasRenderer {
       const alpha = Math.min(1, this.levelIntroTimer * 2.0);
       ctx.save();
       ctx.globalAlpha = alpha;
-      this.roundRect(ctx, 115, 280, 520, 126, 24);
-      const grad = ctx.createLinearGradient(115, 280, 635, 406);
+      this.roundRect(ctx, 115, 344, 520, 126, 24);
+      const grad = ctx.createLinearGradient(115, 344, 635, 470);
       grad.addColorStop(0, '#b91c1c');
       grad.addColorStop(1, '#ea580c');
       ctx.fillStyle = grad;
@@ -1391,11 +1335,11 @@ export class CanvasRenderer {
       ctx.font = '700 34px Microsoft YaHei, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(this.levelIntroText, 375, 326);
+      ctx.fillText(this.levelIntroText, 375, 390);
 
       ctx.fillStyle = '#ffffff';
       ctx.font = '700 18.5px Microsoft YaHei, sans-serif';
-      ctx.fillText(this.levelIntroSub, 375, 374);
+      ctx.fillText(this.levelIntroSub, 375, 438);
       ctx.restore();
     }
   }
@@ -1513,30 +1457,26 @@ export class CanvasRenderer {
     ctx.fillText('+', dmX + dmW - 23, dmY + 24.5);
     this.hitRegions.push({ id: 'btn_diamond_shop', kind: 'hud_diamond_shop', x: dmX, y: dmY, w: dmW, h: dmH });
 
-    // ---------------- 第 2 排：清晰居中 1:1 实时余量信息胶囊 (y = 62..88，16px 清晰大字) ----------------
+    // ---------------- 第 2 排：简洁清爽的总剩余统计胶囊（不显示任何待补提示） ----------------
     const totalLeftCars =
       snap.remainingParkingCars + snap.parkedVehicles.length + snap.vipVehicles.length + snap.onTrackCount;
-    this.roundRect(ctx, 138, 62, 474, 26, 13);
+    this.roundRect(ctx, 195, 62, 360, 26, 13);
     ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
     ctx.fill();
     ctx.lineWidth = 1.8;
     ctx.strokeStyle = '#64748b';
     ctx.stroke();
     ctx.fillStyle = '#0f172a';
-    ctx.font = '700 15.5px Microsoft YaHei, sans-serif';
+    ctx.font = '700 16px Microsoft YaHei, sans-serif';
     ctx.textAlign = 'center';
-    const statLabel =
-      snap.reserveTiles > 0
-        ? `🍎 剩余果蔬 ${snap.remainingTiles}（场上 ${snap.onBoardTiles} + 待补 ${snap.reserveTiles}） · 🚌 ${totalLeftCars} 辆`
-        : `🍎 剩余果蔬 ${snap.remainingTiles} 颗  ·  🚌 剩余车辆 ${totalLeftCars} 辆`;
-    ctx.fillText(statLabel, 375, 75.5);
+    ctx.fillText(`🍎 剩余果蔬 ${snap.remainingTiles}  ·  🚌 剩余车辆 ${totalLeftCars}`, 375, 75.5);
 
-    // ---------------- 底部并排 4 个金色道具按钮（全面放大标签与次数） ----------------
+    // ---------------- 底部并排 4 个金色道具按钮 ----------------
     const btnW = 152;
-    const btnH = 88;
+    const btnH = 82;
     const gap = 22;
     const startX = (W - (btnW * 4 + gap * 3)) / 2;
-    const btnY = H - btnH - 12;
+    const btnY = H - btnH - 10;
 
     const specs: Array<{ type: ItemType; title: string }> = [
       { type: 'Refresh', title: '刷新' },

@@ -363,10 +363,10 @@ const LEVEL_1_CARS: ParkingGridCarConfig[] = [
 
 const LEVEL_1_BOARD: CircularBoardConfig = {
   centerX: 375,
-  centerY: 368,
-  trackRadius: 76,
-  ringRadii: [130, 174, 218],
-  ringTileSizes: [31, 35, 39],
+  centerY: 486,
+  trackRadius: 102,
+  ringRadii: [172, 232, 294],
+  ringTileSizes: [40, 46, 52],
   tilesPerRing: 16,
   startAngleRad: -Math.PI / 2,
   arcStartDeg: 162,
@@ -437,10 +437,10 @@ export const LEVEL_1_CONFIG: LevelConfig = {
  */
 const LEVEL_2_BOARD: CircularBoardConfig = {
   centerX: 375,
-  centerY: 390,
-  trackRadius: 74,
-  ringRadii: [122, 152, 183, 215, 248, 282],
-  ringTileSizes: [19, 21.5, 24, 26, 28, 30],
+  centerY: 498,
+  trackRadius: 96,
+  ringRadii: [156, 192, 229, 267, 306, 345],
+  ringTileSizes: [23, 25.5, 28, 30.5, 33, 35.5],
   tilesPerRing: 28,
   startAngleRad: -Math.PI / 2,
   arcStartDeg: 164,
@@ -507,20 +507,20 @@ function buildSerpentine3BendRectBoard(params: {
   stackOffsetY: number;
   spawnStackHeight: number;
 }): RectBoardConfig {
-  const frameX = 112;
-  const frameY = 96;
-  const frameW = 526;
-  const frameH = 416;
+  const frameX = 104;
+  const frameY = 102;
+  const frameW = 542;
+  const frameH = 624;
   const wallThickness = 24;
   const roadWidth = 44;
-  const stepX = 38;
+  const stepX = 40;
   const { rows, tileSize, stepY, stackOffsetY, spawnStackHeight } = params;
 
-  const roadX1 = 244;
-  const roadX2 = 376;
-  const roadX3 = 508;
-  const topTurnY = 128;
-  const botTurnY = 474;
+  const roadX1 = 240;
+  const roadX2 = 375;
+  const roadX3 = 510;
+  const topTurnY = 134;
+  const botTurnY = 690;
 
   const roadWaypoints: Vec2[] = [
     { x: frameX + 8, y: botTurnY },    // P0: 左墙底部隧道进场口
@@ -533,11 +533,11 @@ function buildSerpentine3BendRectBoard(params: {
     { x: roadX3, y: frameY + 6 },      // P7: 右上顶部隧道出口
   ];
 
-  // 果蔬行均匀分布在上下两条横道之间（顶部留足高塔抬头净空！）
-  const topBandStart = topTurnY + roadWidth / 2 + 34; // ~180
-  const botBandEnd = botTurnY - roadWidth / 2 - 26;   // ~426
+  // 为 2~4 层立体高塔在顶部留足清晰抬头净空
+  const topBandStart = topTurnY + roadWidth / 2 + 62;
+  const botBandEnd = botTurnY - roadWidth / 2 - 28;
   const totalH = (rows - 1) * stepY;
-  const startY = (topBandStart + botBandEnd) / 2 - totalH / 2 + 4;
+  const startY = (topBandStart + botBandEnd) / 2 - totalH / 2 + 8;
 
   const lanes: RectLaneConfig[] = [];
   let li = 0;
@@ -545,12 +545,12 @@ function buildSerpentine3BendRectBoard(params: {
   for (let r = 0; r < rows; r++) {
     const y = Math.round(startY + r * stepY);
 
-    // 1) 最左侧 2 列：紧贴竖道 1 左沿 (198) + 靠左木墙箭头 (160)，pushDirX = +1
+    // 1) 最左侧 2 列：紧贴竖道 1 左沿 (192) + 靠左木墙箭头 (152)，pushDirX = +1
     lanes.push({
       laneIndex: li++,
       row: r,
       side: 'left',
-      frontPos: { x: 198, y },
+      frontPos: { x: 192, y },
       pushDirX: 1,
       visibleDepth: 2,
       spawnerPos: { x: frameX + wallThickness * 0.52, y },
@@ -558,46 +558,46 @@ function buildSerpentine3BendRectBoard(params: {
       roadCorridorIndex: 0,
     });
 
-    // 2) 中左条带左列：紧贴竖道 1 右沿 (292)，立体高层柱，无墙箭头
+    // 2) 中左条带左列：紧贴竖道 1 右沿 (288)
     lanes.push({
       laneIndex: li++,
       row: r,
       side: 'right',
-      frontPos: { x: 292, y },
+      frontPos: { x: 288, y },
       pushDirX: -1,
       visibleDepth: 1,
-      spawnerPos: { x: 292, y },
+      spawnerPos: { x: 288, y },
       hasSpawner: false,
       roadCorridorIndex: 0,
     });
 
-    // 3) 中左条带右列：紧贴竖道 2 左沿 (330)，立体高层柱，无墙箭头
+    // 3) 中左条带右列：紧贴竖道 2 左沿 (328)
     lanes.push({
       laneIndex: li++,
       row: r,
       side: 'left',
-      frontPos: { x: 330, y },
+      frontPos: { x: 328, y },
       pushDirX: 1,
       visibleDepth: 1,
-      spawnerPos: { x: 330, y },
+      spawnerPos: { x: 328, y },
       hasSpawner: false,
       roadCorridorIndex: 1,
     });
 
-    // 4) 中右条带左列：紧贴竖道 2 右沿 (424)，立体高层柱，无墙箭头
+    // 4) 中右条带左列：紧贴竖道 2 右沿 (422)
     lanes.push({
       laneIndex: li++,
       row: r,
       side: 'right',
-      frontPos: { x: 424, y },
+      frontPos: { x: 422, y },
       pushDirX: -1,
       visibleDepth: 1,
-      spawnerPos: { x: 424, y },
+      spawnerPos: { x: 422, y },
       hasSpawner: false,
       roadCorridorIndex: 1,
     });
 
-    // 5) 中右条带右列：紧贴竖道 3 左沿 (462)，立体高层柱，无墙箭头
+    // 5) 中右条带右列：紧贴竖道 3 左沿 (462)
     lanes.push({
       laneIndex: li++,
       row: r,
@@ -610,12 +610,12 @@ function buildSerpentine3BendRectBoard(params: {
       roadCorridorIndex: 2,
     });
 
-    // 6) 最右侧 2 列：紧贴竖道 3 右沿 (556) + 靠右木墙箭头 (594)，pushDirX = -1
+    // 6) 最右侧 2 列：紧贴竖道 3 右沿 (558) + 靠右木墙箭头 (598)，pushDirX = -1
     lanes.push({
       laneIndex: li++,
       row: r,
       side: 'right',
-      frontPos: { x: 556, y },
+      frontPos: { x: 558, y },
       pushDirX: -1,
       visibleDepth: 2,
       spawnerPos: { x: frameX + frameW - wallThickness * 0.52, y },
@@ -641,9 +641,9 @@ function buildSerpentine3BendRectBoard(params: {
     collectStartWaypointIndex: 1,
     collectEndWaypointIndex: 6,
     corridorWaypointRanges: [
-      [1, 2], // 竖道 1（上行）
-      [3, 4], // 竖道 2（下行）
-      [5, 6], // 竖道 3（上行）
+      [1, 2],
+      [3, 4],
+      [5, 6],
     ],
     lanes,
   };
@@ -797,9 +797,9 @@ const DUMMY_CIRCULAR_BOARD: CircularBoardConfig = {
  */
 const RECT_LEVEL_1_BOARD: RectBoardConfig = buildSerpentine3BendRectBoard({
   rows: 4,
-  tileSize: 36,
-  stepY: 64,
-  stackOffsetY: 7.5,
+  tileSize: 38,
+  stepY: 112,
+  stackOffsetY: 16,
   spawnStackHeight: 2,
 });
 
@@ -874,9 +874,9 @@ export const RECT_LEVEL_1_CONFIG: LevelConfig = {
  */
 const RECT_LEVEL_2_BOARD: RectBoardConfig = buildSerpentine3BendRectBoard({
   rows: 5,
-  tileSize: 35,
-  stepY: 54,
-  stackOffsetY: 6.2,
+  tileSize: 38,
+  stepY: 96,
+  stackOffsetY: 13.5,
   spawnStackHeight: 3,
 });
 

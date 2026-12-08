@@ -50,11 +50,11 @@ export interface LayoutRects {
 }
 
 export const DEFAULT_LAYOUT_RECTS: LayoutRects = {
-  parkingLot: { x: 38, y: 642, w: 674, h: 552 },
-  parkingSlotsY: 580,
+  parkingLot: { x: 34, y: 842, w: 682, h: 360 },
+  parkingSlotsY: 778,
   parkingSlotsLeft: 56,
   parkingSlotsWidth: 638,
-  vipAreaCenter: { x: 58, y: 486 },
+  vipAreaCenter: { x: 56, y: 682 },
 };
 
 interface CapacityReservation {
