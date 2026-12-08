@@ -20,63 +20,70 @@ import type {
 } from './types';
 
 /**
- * 矩形 / Z 字折线模式棋盘唯一数据源：
- * - 果蔬沿折线道路左右两侧的等距水平通道（Lane）排列，同一区域内方块尺寸和间距完全一致；
- * - 只有每条通道 depth === 0（直接与道路外轮廓接触）且 state === 'Idle' 的果蔬才可被收集；
- *   隔着空位或隔着其他果蔬均不可收集；
- * - 已有果蔬严格沿本行水平直线向道路平移，绝不跨行上下斜滑、绝不改变已有方块颜色；
- * - 外墙三角箭头为补充入口，按关卡配置的确定性候选池顺序弹出新果蔬，经动画屏障解锁后开放收集；
- * - 总剩余果蔬数严格包含场上可见果蔬 + 全部入口候选池未弹出储备。
+ * 矩形三拐弯蛇形道路 + 立体高层不同色堆叠棋盘数据源：
+ * - 每个格位 (laneIndex, depth) 维护一根竖向立体果蔬栈 `stacks[lane][depth]`（index 0=底层，栈顶=暴露可收集层），
+ *   同一格位可竖向叠放不同颜色的果蔬；
+ * - 只有直接紧贴道路外轮廓 (depth === 0) 格位的最顶层且 state === 'Idle' 的果蔬才可被收集；
+ *   被压在下层的果蔬以及后排 (depth >= 1) 格位均不可隔空/隔层收集；
+ * - 每次收走顶层 1 颗后：
+ *   1) 若该格仍有下层果蔬，下层果蔬立即触发垂直下落动画（isVerticalDrop=true）露出新颜色；
+ *   2) 若该格整摞清空，同一行后排高摞严格水平直线向道路推进（绝不跨行斜滑、不改已有色）；
+ *   3) 靠外墙有三角箭头的通道在尾部空出后，从 spawnerPools 按序弹出新的一摞果蔬（独立 tileSpawned 事件）。
  */
 export class RectBoardModel implements IBoardModel {
   readonly mode: BoardMode = 'rect';
   readonly config: RectBoardConfig;
   private tiles = new Map<TileId, TileModel>();
-  private lanes: (TileId | null)[][] = [];
+  /** stacks[laneIndex][depth] = TileId[]（0=最底层, length-1=最顶层露面果蔬） */
+  private stacks: TileId[][][] = [];
   private spawnerPools: FruitColor[][] = [];
+  /** 记录刚被收走顶层、尚有下层等待播放垂直重力下落动画的格位 */
+  private pendingVerticalDrops = new Set<string>();
   private nextTileId = 1;
   private initialCount = 0;
 
   constructor(
     config: RectBoardConfig,
-    initialLanes: (FruitColor | null)[][],
+    initialStacks: FruitColor[][][],
     spawnerPools: FruitColor[][]
   ) {
     this.config = config;
-    this.reset(initialLanes, spawnerPools);
+    this.reset(initialStacks, spawnerPools);
   }
 
-  reset(initialLanes: (FruitColor | null)[][], spawnerPools: FruitColor[][]): void {
+  reset(initialStacks: FruitColor[][][], spawnerPools: FruitColor[][]): void {
     this.tiles.clear();
-    this.lanes = [];
+    this.stacks = [];
     this.spawnerPools = [];
+    this.pendingVerticalDrops.clear();
     this.nextTileId = 1;
     this.initialCount = 0;
 
     for (let li = 0; li < this.config.lanes.length; li++) {
       const laneCfg = this.config.lanes[li];
-      const row: (TileId | null)[] = [];
+      const laneStacks: TileId[][] = [];
       for (let d = 0; d < laneCfg.visibleDepth; d++) {
-        const color = initialLanes[li]?.[d] ?? null;
-        if (!color) {
-          row.push(null);
-          continue;
+        const colors = initialStacks[li]?.[d] ?? [];
+        const stackIds: TileId[] = [];
+        for (let z = 0; z < colors.length; z++) {
+          const id = this.nextTileId++;
+          this.tiles.set(id, {
+            id,
+            color: colors[z],
+            state: 'Idle',
+            lockToken: 0,
+            ring: d,
+            slot: li,
+            stackLevel: z,
+            logicalPos: this.computeStackPos(d, li, z),
+            targetSize: this.config.tileSize,
+          });
+          stackIds.push(id);
+          this.initialCount++;
         }
-        const id = this.nextTileId++;
-        this.tiles.set(id, {
-          id,
-          color,
-          state: 'Idle',
-          lockToken: 0,
-          ring: d,
-          slot: li,
-          logicalPos: this.computeSlotPos(d, li),
-          targetSize: this.config.tileSize,
-        });
-        row.push(id);
-        this.initialCount++;
+        laneStacks.push(stackIds);
       }
-      this.lanes.push(row);
+      this.stacks.push(laneStacks);
 
       const pool = (spawnerPools[li] ?? []).slice();
       this.spawnerPools.push(pool);
@@ -100,9 +107,12 @@ export class RectBoardModel implements IBoardModel {
     return this.spawnerPools[laneIndex]?.length ?? 0;
   }
 
-  peekSpawnerNext(laneIndex: number): FruitColor | null {
-    const p = this.spawnerPools[laneIndex];
-    return p && p.length > 0 ? p[0] : null;
+  getStackIds(depth: number, laneIndex: number): readonly TileId[] {
+    return this.stacks[laneIndex]?.[depth] ?? [];
+  }
+
+  getStackHeight(depth: number, laneIndex: number): number {
+    return this.stacks[laneIndex]?.[depth]?.length ?? 0;
   }
 
   getEffectCenter(): Vec2 {
@@ -112,6 +122,7 @@ export class RectBoardModel implements IBoardModel {
     };
   }
 
+  /** 平面格位地面中心坐标 */
   computeSlotPos(depth: number, laneIndex: number): Vec2 {
     const lc = this.config.lanes[laneIndex];
     return {
@@ -120,10 +131,20 @@ export class RectBoardModel implements IBoardModel {
     };
   }
 
+  /** 立体堆叠中第 z 层的 2.5D 屏幕坐标（每向上叠加 1 层，Y 上移 stackOffsetY） */
+  computeStackPos(depth: number, laneIndex: number, stackLevel: number): Vec2 {
+    const base = this.computeSlotPos(depth, laneIndex);
+    return {
+      x: base.x,
+      y: base.y - stackLevel * this.config.stackOffsetY,
+    };
+  }
+
+  /** 返回指定格位最顶层（唯一暴露可见面）的果蔬模型 */
   getTileAt(depth: number, laneIndex: number): TileModel | null {
-    const id = this.lanes[laneIndex]?.[depth] ?? null;
-    if (id === null) return null;
-    return this.tiles.get(id) ?? null;
+    const st = this.stacks[laneIndex]?.[depth];
+    if (!st || st.length === 0) return null;
+    return this.tiles.get(st[st.length - 1]) ?? null;
   }
 
   getTileById(id: TileId): TileModel | null {
@@ -171,10 +192,10 @@ export class RectBoardModel implements IBoardModel {
     return counts;
   }
 
-  /** 返回直接接触道路外轮廓 (depth === 0) 且 Idle 的果蔬颜色集合 */
+  /** 仅统计直接接触道路前排 (depth === 0) 格位最顶层且 Idle 的果蔬颜色 */
   innerRingIdleColors(): FruitColor[] {
     const set = new Set<FruitColor>();
-    for (let li = 0; li < this.lanes.length; li++) {
+    for (let li = 0; li < this.stacks.length; li++) {
       const t = this.getTileAt(0, li);
       if (t && t.state === 'Idle') set.add(t.color);
     }
@@ -183,7 +204,7 @@ export class RectBoardModel implements IBoardModel {
 
   countInnerRingColor(color: VehicleColor): number {
     let cnt = 0;
-    for (let li = 0; li < this.lanes.length; li++) {
+    for (let li = 0; li < this.stacks.length; li++) {
       const t = this.getTileAt(0, li);
       if (t && t.state === 'Idle' && (color === 'rainbow' || t.color === color)) cnt++;
     }
@@ -191,7 +212,7 @@ export class RectBoardModel implements IBoardModel {
   }
 
   hasInnerRingColor(color: VehicleColor, includeMoving = false): boolean {
-    for (let li = 0; li < this.lanes.length; li++) {
+    for (let li = 0; li < this.stacks.length; li++) {
       const t = this.getTileAt(0, li);
       if (!t || t.state === 'Removed') continue;
       if (!includeMoving && t.state !== 'Idle') continue;
@@ -200,22 +221,43 @@ export class RectBoardModel implements IBoardModel {
     return false;
   }
 
-  /** 严格直接接触守卫：隔空或后排 (ring > 0) 绝不可被收集 */
+  /**
+   * 严格直接接触 + 栈顶消除守卫：
+   * - 必须 depth === 0 且为该格位最顶层 (stack[stack.length - 1]) 且 state === 'Idle'；
+   * - 被压在下方 (z < top) 或后排 (depth >= 1) 均不可被直接收集！
+   * - 移除后若该格仍有下层果蔬，标记进入待垂直重力下落集合。
+   */
   removeTile(id: TileId): TileModel | null {
     const t = this.tiles.get(id);
     if (!t || t.state !== 'Idle' || t.ring !== 0) return null;
+    const st = this.stacks[t.slot]?.[0];
+    if (!st || st.length === 0 || st[st.length - 1] !== id) return null;
+
+    st.pop();
     t.state = 'Removed';
     t.lockToken = 0;
-    if (this.lanes[t.slot]?.[0] === id) {
-      this.lanes[t.slot][0] = null;
+
+    if (st.length > 0) {
+      this.pendingVerticalDrops.add(`${t.slot}:0`);
     }
     return t;
   }
 
+  consumePendingVerticalDrops(): Array<{ laneIndex: number; depth: number }> {
+    const out: Array<{ laneIndex: number; depth: number }> = [];
+    for (const key of this.pendingVerticalDrops) {
+      const [lStr, dStr] = key.split(':');
+      out.push({ laneIndex: Number(lStr), depth: Number(dStr) });
+    }
+    this.pendingVerticalDrops.clear();
+    return out;
+  }
+
   /**
    * 万能车异色收集后的严格 1:1 静默配平：
-   * 1. 优先替换各入口箭头候选池最深处（尚未弹出）的富余色果蔬（肉眼零感知）；
-   * 2. 若候选池无富余色，再从各通道最靠墙深处 (depth = visibleDepth-1 -> 0) 替换。
+   * 1. 优先替换各入口箭头候选池尾部（尚未弹出）；
+   * 2. 其次替换场上最深处/最底层的隐藏果蔬（玩家尚未看到顶面！）；
+   * 3. 最后才回退到可见顶层。
    */
   rebalanceForRainbowCollection(
     collectedColor: FruitColor,
@@ -234,7 +276,7 @@ export class RectBoardModel implements IBoardModel {
     }
     if (excessColors.size === 0) return false;
 
-    // 1) 优先在候选池尾部（最晚弹出）静默替换
+    // 1) 优先替换候选池尾部
     for (let li = this.spawnerPools.length - 1; li >= 0; li--) {
       const pool = this.spawnerPools[li];
       for (let pi = pool.length - 1; pi >= 0; pi--) {
@@ -245,47 +287,76 @@ export class RectBoardModel implements IBoardModel {
       }
     }
 
-    // 2) 其次在棋盘最靠墙后排替换
-    const maxDepth = Math.max(0, ...this.config.lanes.map((l) => l.visibleDepth));
-    for (const preferIdleOnly of [true, false]) {
-      for (let d = maxDepth - 1; d >= 0; d--) {
-        for (let li = 0; li < this.lanes.length; li++) {
-          const t = this.getTileAt(d, li);
-          if (!t || t.state === 'Removed') continue;
-          if (preferIdleOnly && t.state !== 'Idle') continue;
-          if (excessColors.has(t.color)) {
+    // 2) 其次替换被压在下方（非顶层）的隐藏果蔬，完全无突兀感
+    for (let li = this.stacks.length - 1; li >= 0; li--) {
+      for (let d = this.stacks[li].length - 1; d >= 0; d--) {
+        const st = this.stacks[li][d];
+        for (let z = 0; z < st.length - 1; z++) {
+          const t = this.tiles.get(st[z]);
+          if (t && t.state !== 'Removed' && excessColors.has(t.color)) {
             t.color = collectedColor;
             return true;
           }
         }
       }
     }
-    return false;
-  }
 
-  /** 排序道具：严格保持总果蔬与各色颗数不变，仅把当前场上可见果蔬按优先色聚拢到临路 depth=0 */
-  sortFruitsForPriority(priorityColors: FruitColor[]): number {
-    const occupied: { depth: number; lane: number; tile: TileModel }[] = [];
-    const maxDepth = Math.max(0, ...this.config.lanes.map((l) => l.visibleDepth));
-    // 按深度从小到大 (depth=0 临路优先) 收集所有已占用格位
-    for (let d = 0; d < maxDepth; d++) {
-      for (let li = 0; li < this.lanes.length; li++) {
+    // 3) 最后替换最深格顶层
+    for (let li = this.stacks.length - 1; li >= 0; li--) {
+      for (let d = this.stacks[li].length - 1; d >= 0; d--) {
         const t = this.getTileAt(d, li);
-        if (t && t.state !== 'Removed') {
-          t.state = 'Idle';
-          t.lockToken = 0;
-          occupied.push({ depth: d, lane: li, tile: t });
+        if (t && t.state !== 'Removed' && excessColors.has(t.color)) {
+          t.color = collectedColor;
+          return true;
         }
       }
     }
-    if (occupied.length <= 1) return 0;
+    return false;
+  }
+
+  /**
+   * 排序道具：严格保持场上各色数量与每格叠高结构不变，
+   * 优先将急需颜色放到临路前排 (depth = 0) 的栈顶位置！
+   */
+  sortFruitsForPriority(priorityColors: FruitColor[]): number {
+    this.pendingVerticalDrops.clear();
+    const slotsOrdered: Array<{ lane: number; depth: number; z: number; tile: TileModel }> = [];
+    // 按优先级遍历格位：先所有 depth=0 的栈顶 -> 再后排栈顶 -> 再各格被压下层
+    const maxDepth = Math.max(0, ...this.config.lanes.map((l) => l.visibleDepth));
+    for (let d = 0; d < maxDepth; d++) {
+      for (let li = 0; li < this.stacks.length; li++) {
+        const st = this.stacks[li][d];
+        if (!st || st.length === 0) continue;
+        const topTile = this.tiles.get(st[st.length - 1]);
+        if (topTile && topTile.state !== 'Removed') {
+          topTile.state = 'Idle';
+          topTile.lockToken = 0;
+          slotsOrdered.push({ lane: li, depth: d, z: st.length - 1, tile: topTile });
+        }
+      }
+    }
+    for (let d = 0; d < maxDepth; d++) {
+      for (let li = 0; li < this.stacks.length; li++) {
+        const st = this.stacks[li][d];
+        if (!st || st.length <= 1) continue;
+        for (let z = st.length - 2; z >= 0; z--) {
+          const tile = this.tiles.get(st[z]);
+          if (tile && tile.state !== 'Removed') {
+            tile.state = 'Idle';
+            tile.lockToken = 0;
+            slotsOrdered.push({ lane: li, depth: d, z, tile });
+          }
+        }
+      }
+    }
+    if (slotsOrdered.length <= 1) return 0;
 
     const prioRank = new Map<FruitColor, number>();
     priorityColors.forEach((c, idx) => {
       if (!prioRank.has(c)) prioRank.set(c, idx);
     });
 
-    const sortedTiles = occupied.map((o) => o.tile);
+    const sortedTiles = slotsOrdered.map((s) => s.tile);
     sortedTiles.sort((a, b) => {
       const ra = prioRank.get(a.color) ?? 999;
       const rb = prioRank.get(b.color) ?? 999;
@@ -295,14 +366,17 @@ export class RectBoardModel implements IBoardModel {
     });
 
     let movedCount = 0;
-    for (let idx = 0; idx < occupied.length; idx++) {
-      const target = occupied[idx];
-      const tile = sortedTiles[idx];
-      if (tile.ring !== target.depth || tile.slot !== target.lane) movedCount++;
-      this.lanes[target.lane][target.depth] = tile.id;
-      tile.ring = target.depth;
+    for (let i = 0; i < slotsOrdered.length; i++) {
+      const target = slotsOrdered[i];
+      const tile = sortedTiles[i];
+      if (tile.slot !== target.lane || tile.ring !== target.depth || tile.stackLevel !== target.z) {
+        movedCount++;
+      }
+      this.stacks[target.lane][target.depth][target.z] = tile.id;
       tile.slot = target.lane;
-      tile.logicalPos = this.computeSlotPos(target.depth, target.lane);
+      tile.ring = target.depth;
+      tile.stackLevel = target.z;
+      tile.logicalPos = this.computeStackPos(target.depth, target.lane, target.z);
       tile.targetSize = this.config.tileSize;
       tile.state = 'Idle';
       tile.lockToken = 0;
@@ -310,40 +384,67 @@ export class RectBoardModel implements IBoardModel {
     return movedCount;
   }
 
-  moveTileLogical(id: TileId, toDepth: number, toLane: number, lockToken: AnimToken): void {
-    const t = this.tiles.get(id);
-    if (!t || t.state === 'Removed') return;
-    if (this.lanes[t.slot]?.[t.ring] === id) {
-      this.lanes[t.slot][t.ring] = null;
+  /** 将某格整摞果蔬水平直线平移到同通道的另一深度 */
+  moveStackLogical(laneIndex: number, fromDepth: number, toDepth: number, lockToken: AnimToken): void {
+    const src = this.stacks[laneIndex][fromDepth];
+    this.stacks[laneIndex][toDepth] = src;
+    this.stacks[laneIndex][fromDepth] = [];
+    for (let z = 0; z < src.length; z++) {
+      const t = this.tiles.get(src[z]);
+      if (!t || t.state === 'Removed') continue;
+      t.ring = toDepth;
+      t.slot = laneIndex;
+      t.stackLevel = z;
+      t.logicalPos = this.computeStackPos(toDepth, laneIndex, z);
+      t.state = 'Moving';
+      t.lockToken = lockToken;
     }
-    this.lanes[toLane][toDepth] = id;
-    t.ring = toDepth;
-    t.slot = toLane;
-    t.logicalPos = this.computeSlotPos(toDepth, toLane);
-    t.targetSize = this.config.tileSize;
-    t.state = 'Moving';
-    t.lockToken = lockToken;
   }
 
-  /** 从指定通道入口候选池队头弹出 1 颗新果蔬并写入目标空位（初始状态 Moving，等动画完结解锁） */
-  spawnFromPoolLogical(laneIndex: number, toDepth: number, lockToken: AnimToken): TileModel | null {
+  /** 将指定格位内全部剩余果蔬标记为垂直下落锁定态 */
+  lockStackForVerticalDrop(laneIndex: number, depth: number, lockToken: AnimToken): TileModel[] {
+    const st = this.stacks[laneIndex]?.[depth] ?? [];
+    const list: TileModel[] = [];
+    for (let z = 0; z < st.length; z++) {
+      const t = this.tiles.get(st[z]);
+      if (!t || t.state === 'Removed') continue;
+      t.stackLevel = z;
+      t.logicalPos = this.computeStackPos(depth, laneIndex, z);
+      t.state = 'Moving';
+      t.lockToken = lockToken;
+      list.push(t);
+    }
+    return list;
+  }
+
+  /** 从指定通道入口候选池弹出新的一摞（最多 spawnStackHeight 层不同色果蔬）填入空位 */
+  spawnStackFromPoolLogical(laneIndex: number, toDepth: number, lockToken: AnimToken): TileModel[] {
     const pool = this.spawnerPools[laneIndex];
-    if (!pool || pool.length === 0) return null;
-    const color = pool.shift()!;
-    const id = this.nextTileId++;
-    const tile: TileModel = {
-      id,
-      color,
-      state: 'Moving',
-      lockToken,
-      ring: toDepth,
-      slot: laneIndex,
-      logicalPos: this.computeSlotPos(toDepth, laneIndex),
-      targetSize: this.config.tileSize,
-    };
-    this.tiles.set(id, tile);
-    this.lanes[laneIndex][toDepth] = id;
-    return tile;
+    if (!pool || pool.length === 0) return [];
+    const count = Math.min(this.config.spawnStackHeight, pool.length);
+    const spawned: TileModel[] = [];
+    const ids: TileId[] = [];
+
+    for (let z = 0; z < count; z++) {
+      const color = pool.shift()!;
+      const id = this.nextTileId++;
+      const tile: TileModel = {
+        id,
+        color,
+        state: 'Moving',
+        lockToken,
+        ring: toDepth,
+        slot: laneIndex,
+        stackLevel: z,
+        logicalPos: this.computeStackPos(toDepth, laneIndex, z),
+        targetSize: this.config.tileSize,
+      };
+      this.tiles.set(id, tile);
+      ids.push(id);
+      spawned.push(tile);
+    }
+    this.stacks[laneIndex][toDepth] = ids;
+    return spawned;
   }
 
   unlockTiles(tileIds: TileId[], token: AnimToken): void {
@@ -359,12 +460,13 @@ export class RectBoardModel implements IBoardModel {
   serialize(): SerializedRectBoard {
     return {
       mode: 'rect',
-      lanes: this.lanes.map((row) =>
-        row.map((id) => {
-          if (id === null) return null;
-          const t = this.tiles.get(id);
-          return t && t.state !== 'Removed' ? t.color : null;
-        })
+      stacks: this.stacks.map((lane) =>
+        lane.map((st) =>
+          st
+            .map((id) => this.tiles.get(id))
+            .filter((t): t is TileModel => Boolean(t && t.state !== 'Removed'))
+            .map((t) => t.color)
+        )
       ),
       spawnerPools: this.spawnerPools.map((p) => p.slice()),
     };
@@ -372,15 +474,16 @@ export class RectBoardModel implements IBoardModel {
 
   restore(data: SerializedBoardData): void {
     if (data.mode !== 'rect') return;
-    this.reset(data.lanes, data.spawnerPools);
+    this.reset(data.stacks, data.spawnerPools);
   }
 }
 
 /**
- * 矩形 / 折线模式严格“同行水平直线推进 + 墙边箭头入口按序弹出”补位策略：
- * - 已有果蔬移动与入口新果蔬生成严格分离（isSpawn=false vs isSpawn=true + 独立 spawnedEvents）；
- * - 绝不跨行斜滑，绝不改变已有方块颜色，遇 Moving 块不越层；
- * - 入口新弹出块附加微小延迟，视觉上清晰呈现“前排被收 -> 后排直线前推 -> 箭头亮起弹出新果蔬”。
+ * 矩形三拐弯多层堆叠补位策略：
+ * 1. 【垂直重力下落】：顶层被收走且同格仍有下层不同色果蔬 -> 立即播放垂直重力下落动画，
+ *    将新露出的下层果蔬锁定直至落定后解锁可收；
+ * 2. 【水平直线推进】：某格整摞清空后 -> 同行后排整摞严格水平直线向道路推进（绝不跨行斜滑）；
+ * 3. 【入口箭头按序弹出】：靠外墙有三角箭头的通道空出尾格且储备非空 -> 亮金光弹出新的一摞不同色果蔬。
  */
 export class RectLaneRefillStrategy implements IBoardRefillStrategy {
   buildAndApplyPlan(
@@ -393,181 +496,202 @@ export class RectLaneRefillStrategy implements IBoardRefillStrategy {
     const board = boardBase;
     const L = board.laneCount;
 
-    const plannedMoves: Array<{
-      tileId: TileId;
-      color: FruitColor;
-      fromDepth: number;
-      toDepth: number;
-      laneIndex: number;
-      fromPos: Vec2;
-      toPos: Vec2;
-      delaySec: number;
-    }> = [];
-    const plannedSpawns: Array<{
-      laneIndex: number;
-      toDepth: number;
-      spawnerPos: Vec2;
-      toPos: Vec2;
-      delaySec: number;
-    }> = [];
-
-    for (let li = 0; li < L; li++) {
-      const laneCfg = board.getLaneConfig(li)!;
-      const D = laneCfg.visibleDepth;
-
-      const work: (TileId | null)[] = [];
-      const movable = new Set<TileId>();
-      const origInfo = new Map<TileId, { depth: number; pos: Vec2; color: FruitColor }>();
-
-      for (let d = 0; d < D; d++) {
-        const t = board.getTileAt(d, li);
-        if (t && t.state !== 'Removed') {
-          work.push(t.id);
-          if (t.state === 'Idle') {
-            movable.add(t.id);
-            origInfo.set(t.id, { depth: d, pos: { ...t.logicalPos }, color: t.color });
-          }
-        } else {
-          work.push(null);
-        }
-      }
-
-      // 阶段 A：同通道已有块水平直线向道路推进（depth 减小方向）
-      let laneHadShift = false;
-      for (let d = 0; d < D - 1; d++) {
-        if (work[d] !== null) continue;
-        for (let donor = d + 1; donor < D; donor++) {
-          const tid = work[donor];
-          if (tid === null) continue;
-          if (!movable.has(tid)) break; // 遇到 Moving 不越层
-          work[donor] = null;
-          work[d] = tid;
-          laneHadShift = true;
-          break;
-        }
-      }
-
-      let shiftOrder = 0;
-      for (let d = 0; d < D; d++) {
-        const tid = work[d];
-        if (tid === null) continue;
-        const orig = origInfo.get(tid);
-        if (orig && orig.depth !== d) {
-          plannedMoves.push({
-            tileId: tid,
-            color: orig.color,
-            fromDepth: orig.depth,
-            toDepth: d,
-            laneIndex: li,
-            fromPos: orig.pos,
-            toPos: board.computeSlotPos(d, li),
-            delaySec: Math.min(0.14, shiftOrder * 0.032),
-          });
-          shiftOrder++;
-        }
-      }
-
-      // 阶段 B：若有入口箭头且候选池仍有储备，从墙边空位依次弹出新果蔬
-      if (laneCfg.hasSpawner && board.getSpawnerRemaining(li) > 0) {
-        let canSpawnCount = board.getSpawnerRemaining(li);
-        // 找出连续尾部空位（确保不越过任何后排方块）
-        let lastOccupied = -1;
-        for (let d = D - 1; d >= 0; d--) {
-          if (work[d] !== null) {
-            lastOccupied = d;
-            break;
-          }
-        }
-        let spawnOrder = 0;
-        for (let d = lastOccupied + 1; d < D && canSpawnCount > 0; d++) {
-          plannedSpawns.push({
-            laneIndex: li,
-            toDepth: d,
-            spawnerPos: { ...laneCfg.spawnerPos },
-            toPos: board.computeSlotPos(d, li),
-            delaySec: (laneHadShift ? 0.085 : 0.015) + spawnOrder * 0.05,
-          });
-          canSpawnCount--;
-          spawnOrder++;
-        }
-      }
-    }
-
-    if (plannedMoves.length === 0 && plannedSpawns.length === 0) return null;
-
-    // 先为移动和新生成分配 taskId，再统一开启 AnimLockGuard 屏障
     const moves: TileMoveStep[] = [];
     const spawnedEvents: RefillBuildResult['spawnedEvents'] = [];
     const tileIds: TileId[] = [];
     const taskIds: number[] = [];
 
-    // 预生成新果蔬（先用临时 lockToken = 0，openGroup 后写正式 token）
-    const createdSpawns: Array<{ tile: TileModel; sp: (typeof plannedSpawns)[number] }> = [];
-    for (const sp of plannedSpawns) {
-      const tile = board.spawnFromPoolLogical(sp.laneIndex, sp.toDepth, 0);
-      if (tile) {
-        createdSpawns.push({ tile, sp });
+    // 预扫描需要垂直下落的格位
+    const drops = board.consumePendingVerticalDrops();
+    const dropSpecs: Array<{ laneIndex: number; depth: number; tiles: TileModel[] }> = [];
+    for (const dr of drops) {
+      const ids = board.getStackIds(dr.depth, dr.laneIndex);
+      if (ids.length === 0) continue;
+      const allIdle = ids.every((id) => board.getTileById(id)?.state === 'Idle');
+      if (!allIdle) continue;
+      const tiles = ids
+        .map((id) => board.getTileById(id))
+        .filter((t): t is TileModel => Boolean(t && t.state !== 'Removed'));
+      if (tiles.length > 0) {
+        dropSpecs.push({ laneIndex: dr.laneIndex, depth: dr.depth, tiles });
       }
     }
 
-    for (const pm of plannedMoves) {
-      const taskId = lockGuard.allocateTaskId();
-      taskIds.push(taskId);
-      tileIds.push(pm.tileId);
-      moves.push({
-        taskId,
-        tileId: pm.tileId,
-        color: pm.color,
-        fromRing: pm.fromDepth,
-        fromSlot: pm.laneIndex,
-        toRing: pm.toDepth,
-        toSlot: pm.laneIndex,
-        fromPos: pm.fromPos,
-        toPos: pm.toPos,
-        fromSize: board.config.tileSize,
-        toSize: board.config.tileSize,
-        isSpawn: false,
-        delaySec: pm.delaySec,
-      });
+    // 预扫描需要整摞水平平移与入口弹出的通道
+    const stackShifts: Array<{ laneIndex: number; fromDepth: number; toDepth: number; tiles: TileModel[] }> = [];
+    const stackSpawns: Array<{ laneIndex: number; toDepth: number; spawnerPos: Vec2; delaySec: number }> = [];
+
+    for (let li = 0; li < L; li++) {
+      const laneCfg = board.getLaneConfig(li)!;
+      const D = laneCfg.visibleDepth;
+      const workOccupied: (number | null)[] = []; // 记录原始 depth（null 表示空）
+      let blockedByMoving = false;
+
+      for (let d = 0; d < D; d++) {
+        const ids = board.getStackIds(d, li);
+        if (ids.length === 0) {
+          workOccupied.push(null);
+        } else {
+          const isIdle = ids.every((id) => board.getTileById(id)?.state === 'Idle');
+          if (!isIdle) blockedByMoving = true;
+          workOccupied.push(d);
+        }
+      }
+      if (blockedByMoving) continue;
+
+      let laneShifted = false;
+      for (let d = 0; d < D - 1; d++) {
+        if (workOccupied[d] !== null) continue;
+        for (let donor = d + 1; donor < D; donor++) {
+          if (workOccupied[donor] === null) continue;
+          const origDepth = workOccupied[donor]!;
+          workOccupied[donor] = null;
+          workOccupied[d] = origDepth;
+          laneShifted = true;
+          const ids = board.getStackIds(origDepth, li);
+          const tiles = ids
+            .map((id) => board.getTileById(id))
+            .filter((t): t is TileModel => Boolean(t && t.state !== 'Removed'));
+          stackShifts.push({ laneIndex: li, fromDepth: origDepth, toDepth: d, tiles });
+          break;
+        }
+      }
+
+      // 若该通道靠外墙配有箭头且储备非空，向尾端连续空位弹出新摞
+      if (laneCfg.hasSpawner && board.getSpawnerRemaining(li) > 0) {
+        let lastOcc = -1;
+        for (let d = D - 1; d >= 0; d--) {
+          if (workOccupied[d] !== null) {
+            lastOcc = d;
+            break;
+          }
+        }
+        let remain = board.getSpawnerRemaining(li);
+        let spIdx = 0;
+        for (let d = lastOcc + 1; d < D && remain > 0; d++) {
+          stackSpawns.push({
+            laneIndex: li,
+            toDepth: d,
+            spawnerPos: { ...laneCfg.spawnerPos },
+            delaySec: (laneShifted ? 0.08 : 0.015) + spIdx * 0.05,
+          });
+          remain = Math.max(0, remain - board.config.spawnStackHeight);
+          spIdx++;
+        }
+      }
     }
 
-    for (const { tile, sp } of createdSpawns) {
-      const taskId = lockGuard.allocateTaskId();
-      taskIds.push(taskId);
-      tileIds.push(tile.id);
-      moves.push({
-        taskId,
-        tileId: tile.id,
-        color: tile.color,
-        fromRing: sp.toDepth + 1,
-        fromSlot: sp.laneIndex,
-        toRing: sp.toDepth,
-        toSlot: sp.laneIndex,
-        fromPos: sp.spawnerPos,
-        toPos: sp.toPos,
-        fromSize: board.config.tileSize * 0.45,
-        toSize: board.config.tileSize,
-        isSpawn: true,
-        delaySec: sp.delaySec,
-      });
+    if (dropSpecs.length === 0 && stackShifts.length === 0 && stackSpawns.length === 0) {
+      return null;
+    }
+
+    // 1) 记录垂直重力下落步骤（上方果蔬向下坠落 1 个叠高步距并弹性落定）
+    const dropPx = board.config.stackOffsetY + 7;
+    for (const ds of dropSpecs) {
+      for (const t of ds.tiles) {
+        const taskId = lockGuard.allocateTaskId();
+        taskIds.push(taskId);
+        tileIds.push(t.id);
+        const toPos = board.computeStackPos(ds.depth, ds.laneIndex, t.stackLevel);
+        moves.push({
+          taskId,
+          tileId: t.id,
+          color: t.color,
+          fromRing: ds.depth,
+          fromSlot: ds.laneIndex,
+          toRing: ds.depth,
+          toSlot: ds.laneIndex,
+          fromPos: { x: toPos.x, y: toPos.y - dropPx },
+          toPos,
+          fromSize: board.config.tileSize,
+          toSize: board.config.tileSize,
+          isVerticalDrop: true,
+          delaySec: 0,
+        });
+      }
+    }
+
+    // 2) 记录并立即执行整摞水平直线推进（先安全把后排已有整摞移走，腾出墙边空位再执行入口弹出！）
+    for (const sh of stackShifts) {
+      for (const t of sh.tiles) {
+        const taskId = lockGuard.allocateTaskId();
+        taskIds.push(taskId);
+        tileIds.push(t.id);
+        moves.push({
+          taskId,
+          tileId: t.id,
+          color: t.color,
+          fromRing: sh.fromDepth,
+          fromSlot: sh.laneIndex,
+          toRing: sh.toDepth,
+          toSlot: sh.laneIndex,
+          fromPos: { ...t.logicalPos },
+          toPos: board.computeStackPos(sh.toDepth, sh.laneIndex, t.stackLevel),
+          fromSize: board.config.tileSize,
+          toSize: board.config.tileSize,
+          isSpawn: false,
+          delaySec: 0,
+        });
+      }
+      board.moveStackLogical(sh.laneIndex, sh.fromDepth, sh.toDepth, 0);
+    }
+
+    // 3) 后排已全部腾空后再向墙边空位生成入口新摞（先临时 token=0，openGroup 后统一赋正式 token）
+    const createdSpawns: Array<{ sp: (typeof stackSpawns)[number]; tiles: TileModel[] }> = [];
+    for (const sp of stackSpawns) {
+      const tiles = board.spawnStackFromPoolLogical(sp.laneIndex, sp.toDepth, 0);
+      if (tiles.length > 0) createdSpawns.push({ sp, tiles });
+    }
+    for (const { sp, tiles } of createdSpawns) {
+      for (let z = 0; z < tiles.length; z++) {
+        const t = tiles[z];
+        const taskId = lockGuard.allocateTaskId();
+        taskIds.push(taskId);
+        tileIds.push(t.id);
+        const toPos = board.computeStackPos(sp.toDepth, sp.laneIndex, z);
+        moves.push({
+          taskId,
+          tileId: t.id,
+          color: t.color,
+          fromRing: sp.toDepth + 1,
+          fromSlot: sp.laneIndex,
+          toRing: sp.toDepth,
+          toSlot: sp.laneIndex,
+          fromPos: { x: sp.spawnerPos.x, y: sp.spawnerPos.y - z * board.config.stackOffsetY },
+          toPos,
+          fromSize: board.config.tileSize * 0.48,
+          toSize: board.config.tileSize,
+          isSpawn: true,
+          delaySec: sp.delaySec + z * 0.025,
+        });
+      }
+      const topT = tiles[tiles.length - 1];
       spawnedEvents.push({
-        tileId: tile.id,
+        tileId: topT.id,
         laneIndex: sp.laneIndex,
-        color: tile.color,
+        color: topT.color,
         spawnerPos: sp.spawnerPos,
-        toPos: sp.toPos,
+        toPos: topT.logicalPos,
       });
     }
 
     const token = lockGuard.openGroup(levelGen, tileIds, taskIds, timeoutSec);
     if (token === 0) return null;
 
-    for (const pm of plannedMoves) {
-      board.moveTileLogical(pm.tileId, pm.toDepth, pm.laneIndex, token);
+    for (const ds of dropSpecs) {
+      board.lockStackForVerticalDrop(ds.laneIndex, ds.depth, token);
     }
-    for (const { tile } of createdSpawns) {
-      tile.lockToken = token;
-      tile.state = 'Moving';
+    for (const sh of stackShifts) {
+      for (const t of sh.tiles) {
+        t.lockToken = token;
+        t.state = 'Moving';
+      }
+    }
+    for (const { tiles } of createdSpawns) {
+      for (const t of tiles) {
+        t.lockToken = token;
+        t.state = 'Moving';
+      }
     }
 
     return { token, moves, spawnedEvents };

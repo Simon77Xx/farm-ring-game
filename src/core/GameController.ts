@@ -133,17 +133,21 @@ export class GameController {
     this.selectionMode = 'none';
     this.rngSeed = 202600 + cfg.levelId * 97;
 
-    if (this.mode === 'rect' && this.config.rectBoard && this.config.initialRectLanes) {
+    if (this.mode === 'rect' && this.config.rectBoard && this.config.initialRectStacks) {
       this.board = new RectBoardModel(
         this.config.rectBoard,
-        this.config.initialRectLanes,
+        this.config.initialRectStacks,
         this.config.rectSpawnerPools ?? []
       );
       this.track = new PolylineTrackPath(this.config.rectBoard);
       this.refillStrategy = new RectLaneRefillStrategy();
     } else {
       this.mode = 'circular';
-      this.board = new BoardModel(this.config.board, this.config.initialRings);
+      this.board = new BoardModel(
+        this.config.board,
+        this.config.initialRings,
+        this.config.circularOuterPools
+      );
       this.track = new OmegaRingTrackPath(this.config.board);
       this.refillStrategy = new RingRadialColumnRefillStrategy();
     }

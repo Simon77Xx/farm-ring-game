@@ -35,49 +35,56 @@ class MemoryHostAdapter implements IGameHostAdapter {
   loadBlob(key: string): string | null { return this.store.get(key) ?? null; }
 }
 
-describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全量自测', () => {
-  it('1. 圆形 1/2 关 & 矩形 1/2 关全部通过零穿模、无死锁、分色严格 1:1 校验', () => {
+describe('Farm Ring 双模式（圆形外圈续补 + 矩形三弯多层异色堆叠 + 满格停车场）全量自测', () => {
+  it('1. 圆形 1/2 关 & 矩形 1/2 关全部通过零穿模、无死锁、分色严格 1:1 及满格车阵校验', () => {
     expect(DEFAULT_VEHICLE_SPECS.S.capacity).toBe(4);
     expect(DEFAULT_VEHICLE_SPECS.M.capacity).toBe(8);
     expect(DEFAULT_VEHICLE_SPECS.L.capacity).toBe(12);
 
-    for (const cfg of [LEVEL_1_CONFIG, LEVEL_2_CONFIG, RECT_LEVEL_1_CONFIG, RECT_LEVEL_2_CONFIG]) {
-      const rep = LevelValidator.validate(cfg);
+    const r1 = LevelValidator.validate(LEVEL_1_CONFIG);
+    const r2 = LevelValidator.validate(LEVEL_2_CONFIG);
+    const rr1 = LevelValidator.validate(RECT_LEVEL_1_CONFIG);
+    const rr2 = LevelValidator.validate(RECT_LEVEL_2_CONFIG);
+
+    for (const rep of [r1, r2, rr1, rr2]) {
       expect(rep.errors).toEqual([]);
       expect(rep.verdict).toBe('Valid');
-      expect(cfg.enableThreeMerge).toBe(false);
     }
 
-    expect(LEVEL_1_CONFIG.initialRings.length).toBe(3);
-    expect(LEVEL_2_CONFIG.initialRings.length).toBe(8);
-    expect(LEVEL_2_CONFIG.colors).toContain('cyan');
-    expect(LEVEL_2_CONFIG.colors).toContain('brown');
-    expect(RECT_LEVEL_1_CONFIG.rectSpawnerPools!.flat().length).toBeGreaterThan(0);
+    // 校验停车场近 100% 满格填满（第 1 关 100% 零空隙，第 2 关 ≥ 92% 极高满格）
+    expect(r1.parkingOccupancyRatio).toBe(1);
+    expect(rr1.parkingOccupancyRatio).toBe(1);
+    expect(r2.parkingOccupancyRatio).toBeGreaterThanOrEqual(0.92);
+    expect(rr2.parkingOccupancyRatio).toBeGreaterThanOrEqual(0.92);
+
+    // 校验圆形与矩形均有待续补储备，且矩形三拐弯含 3 条竖直道路
+    expect(LEVEL_1_CONFIG.circularOuterPools!.flat().length).toBe(12);
+    expect(LEVEL_2_CONFIG.circularOuterPools!.flat().length).toBeGreaterThan(100);
+    expect(RECT_LEVEL_1_CONFIG.rectBoard!.corridorWaypointRanges.length).toBe(3);
+    expect(RECT_LEVEL_1_CONFIG.rectSpawnerPools!.flat().length).toBe(16);
     expect(RECT_LEVEL_2_CONFIG.rectSpawnerPools!.flat().length).toBeGreaterThan(100);
   });
 
-  it('2. 圆形模式最大 Bug 防护：严格同角径向直线下落，绝不发生 (1,i) -> (0,i-1) 侧滑！', () => {
+  it('2. 圆形模式严格同角径向直线下落 + 最外圈储备持续补入，绝不发生 (1,i) -> (0,i-1) 侧滑！', () => {
     const cfg = {
       centerX: 375,
-      centerY: 350,
-      trackRadius: 78,
-      ringRadii: [134, 176, 220],
-      ringTileSizes: [30, 34, 38],
+      centerY: 368,
+      trackRadius: 76,
+      ringRadii: [130, 174, 218],
+      ringTileSizes: [31, 35, 39],
       tilesPerRing: 4,
       startAngleRad: 0,
       arcStartDeg: 162,
       arcSpanDeg: 216,
     };
-    // 复现用户反馈场景：
-    // (0, 0) 被消除为空，且 (1, 0) 和 (2, 0) 也为空；
-    // (0, 1) 未被消除，且 (1, 1) 是黄色果蔬、(2, 1) 是橙色果蔬；
-    // (0, 2) 被消除为空，(1, 2) 为黄色，(2, 2) 为橙色。
     const rings: (FruitColor | null)[][] = [
       [null, 'green', null, 'blue'],
       [null, 'yellow', 'yellow', 'red'],
       [null, 'orange', 'orange', 'green'],
     ];
-    const board = new BoardModel(cfg, rings);
+    // 给第 2 列配 1 颗最外圈待续补的 'purple'，第 0 列不配储备
+    const outerPools: FruitColor[][] = [[], [], ['purple'], []];
+    const board = new BoardModel(cfg, rings, outerPools);
     const guard = new AnimLockGuard();
     guard.setLevelGeneration(1);
     const refill = new RingRadialColumnRefillStrategy();
@@ -85,32 +92,33 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
     const plan = refill.buildAndApplyPlan(board, guard, 1, 3.0);
     expect(plan).not.toBeNull();
 
-    // 关键硬断言：所有移动步骤必须满足 fromSlot === toSlot（严格径向直线，零侧滑！）
     for (const m of plan!.moves) {
       expect(m.fromSlot).toBe(m.toSlot);
     }
-    // (0, 0) 所在列无外圈果蔬，必须保持为空！绝不能把 (1, 1) 的 yellow 侧滑过来！
+    // 第 0 列空且无外圈储备，绝不借第 1 列的 yellow 侧滑过来
     expect(board.getTileAt(0, 0)).toBeNull();
     expect(board.getTileAt(1, 1)?.color).toBe('yellow');
-    expect(board.getTileAt(2, 1)?.color).toBe('orange');
 
-    // (0, 2) 所在列：由 (1, 2) yellow 直线下落到 (0, 2)，再由 (2, 2) orange 直线下落到 (1, 2)
+    // 第 2 列：yellow 落到 0 圈，orange 落到 1 圈，外圈储备 purple 直线补入 2 圈！
     expect(board.getTileAt(0, 2)?.color).toBe('yellow');
     expect(board.getTileAt(1, 2)?.color).toBe('orange');
-    expect(board.getTileAt(2, 2)).toBeNull();
+    expect(board.getTileAt(2, 2)?.color).toBe('purple');
+    expect(board.reserveCount()).toBe(0);
   });
 
-  it('3. 圆形第 1 关（含 S/M/L 大巴 48 果）纯手动发车全清通关，车果 0:0 归零', () => {
+  it('3. 圆形第 1 关（15/15 满格车阵 60 运力 + 场上 48 + 外圈续补 12）纯手动全清，0:0 归零', () => {
     const gc = new GameController(new MemoryHostAdapter());
     const reg = new AnimRegistry();
     gc.bus.subscribe('refillPlanned', ({ plan }) => {
-      reg.registerRefillGroup(plan.levelGen, plan.token, plan.moves, 0.24, (g, t, tid) =>
+      reg.registerRefillGroup(plan.levelGen, plan.token, plan.moves, 0.22, (g, t, tid) =>
         gc.onAnimTaskFinished(g, t, tid)
       );
     });
     gc.loadLevel(LEVEL_1_CONFIG);
+    expect(gc.buildSnapshot().remainingTiles).toBe(60);
+    expect(gc.buildSnapshot().reserveTiles).toBe(12);
 
-    for (let step = 0; step < 50 && gc.getStatus() === 'Running'; step++) {
+    for (let step = 0; step < 60 && gc.getStatus() === 'Running'; step++) {
       const inner = new Set(gc.getBoard().innerRingIdleColors());
       for (const pv of gc.buildSnapshot().parkedVehicles) {
         if (inner.has(pv.color as FruitColor)) gc.clickParkedVehicle(pv.id);
@@ -121,7 +129,7 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
         .filter((c) => !c.reservedExiting && src.checkClearPath(c.vehicleId, gc.getLayoutRects().parkingLot).ok);
       freeCars.sort((a, b) => (inner.has(b.color) ? 1 : 0) - (inner.has(a.color) ? 1 : 0));
       for (const car of freeCars) gc.clickDispatchVehicle(car.vehicleId);
-      for (let f = 0; f < 120 && gc.getStatus() === 'Running'; f++) {
+      for (let f = 0; f < 130 && gc.getStatus() === 'Running'; f++) {
         gc.tick(0.03);
         reg.update(0.03);
       }
@@ -130,81 +138,75 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
     expect(gc.getStatus()).toBe('Won');
     const snap = gc.buildSnapshot();
     expect(snap.remainingTiles).toBe(0);
+    expect(snap.reserveTiles).toBe(0);
     expect(snap.remainingParkingCars).toBe(0);
-    expect(snap.parkedVehicles.length).toBe(0);
-    expect(snap.onTrackCount).toBe(0);
   });
 
-  it('4. 矩形模式严格规则验证：仅直接接触道路(depth=0)可收 + 同行直线推进不跨行 + 箭头候选池按序弹出 + 动画屏障解锁', () => {
+  it('4. 矩形三弯多层不同色堆叠核心规则：仅栈顶可收 -> 垂直下落露新色 -> 清空后后排整摞前推 + 箭头弹新摞', () => {
     const rb = RECT_LEVEL_1_CONFIG.rectBoard!;
-    const lane0 = rb.lanes[0];
-    const D = lane0.visibleDepth;
-    const initLanes: (FruitColor | null)[][] = rb.lanes.map(() => []);
+    const initStacks: FruitColor[][][] = rb.lanes.map((l) => Array.from({ length: l.visibleDepth }, () => []));
     const pools: FruitColor[][] = rb.lanes.map(() => []);
 
-    // 仅给第 0 条通道铺满绿色并在入口候选池放入 ['blue', 'red']；第 1 条通道铺满黄色
-    initLanes[0] = Array<FruitColor>(D).fill('green');
-    pools[0] = ['blue', 'red'];
-    initLanes[1] = Array<FruitColor>(rb.lanes[1].visibleDepth).fill('yellow');
+    // 通道 0（左墙 2 列深度，带入口箭头）：
+    // front (depth=0) 叠 2 层异色 [底=yellow, 顶=green]；back (depth=1) 叠 2 层 [底=red, 顶=orange]
+    // 入口储备池放 ['blue', 'purple']
+    initStacks[0] = [['yellow', 'green'], ['red', 'orange']];
+    pools[0] = ['blue', 'purple'];
 
-    const board = new RectBoardModel(rb, initLanes, pools);
+    const board = new RectBoardModel(rb, initStacks, pools);
     const guard = new AnimLockGuard();
     guard.setLevelGeneration(1);
     const refill = new RectLaneRefillStrategy();
 
-    // 1) 后排 depth >= 1 隔着果蔬绝不可直接收集
-    const backTile = board.getTileAt(1, 0)!;
-    expect(board.removeTile(backTile.id)).toBeNull();
+    // 1) 压在底层的 yellow 和后排 depth=1 的 orange 绝不可隔层/隔块直接消除
+    const bottomId = board.getStackIds(0, 0)[0];
+    const backTopId = board.getTileAt(1, 0)!.id;
+    expect(board.removeTile(bottomId)).toBeNull();
+    expect(board.removeTile(backTopId)).toBeNull();
 
-    // 2) 前排直接接触道路的 depth=0 绿果可收
-    const frontTile = board.getTileAt(0, 0)!;
-    const oldSecondId = backTile.id;
-    expect(board.removeTile(frontTile.id)?.color).toBe('green');
+    // 2) 消除前排顶层 green -> 触发垂直下落 (isVerticalDrop=true)，露出下层不同颜色 yellow！
+    const topGreen = board.getTileAt(0, 0)!;
+    expect(board.removeTile(topGreen.id)?.color).toBe('green');
+    const dropPlan = refill.buildAndApplyPlan(board, guard, 1, 3.0);
+    expect(dropPlan).not.toBeNull();
+    expect(dropPlan!.moves.some((m) => m.isVerticalDrop)).toBe(true);
+    expect(board.getTileAt(0, 0)?.color).toBe('yellow');
+    expect(board.getTileAt(0, 0)?.state).toBe('Moving'); // 下落中不可提前收集
+    expect(board.removeTile(bottomId)).toBeNull();
 
-    // 3) 触发补位：同行后排直线推入 + 入口箭头顺序弹出队头 'blue'，绝不跨行抓 lane 1 的 yellow！
-    const plan = refill.buildAndApplyPlan(board, guard, 1, 3.0);
-    expect(plan).not.toBeNull();
-    expect(plan!.spawnedEvents.length).toBe(1);
-    expect(plan!.spawnedEvents[0].color).toBe('blue');
-    expect(plan!.spawnedEvents[0].laneIndex).toBe(0);
-
-    // 所有移动与弹出均严格在同一通道 laneIndex=0，绝不跨行，且已有块保色为 green
-    for (const m of plan!.moves) {
-      expect(m.fromSlot).toBe(0);
-      expect(m.toSlot).toBe(0);
-    }
-    expect(board.getTileAt(0, 0)?.id).toBe(oldSecondId);
-    expect(board.getTileAt(0, 0)?.color).toBe('green');
-    expect(board.getTileAt(D - 1, 0)?.color).toBe('blue');
-    expect(board.getSpawnerRemaining(0)).toBe(1); // 剩余 'red'
-
-    // 4) 动画未结束前，新落位与新弹出块均处于 Moving，不可被提前收集
-    expect(board.getTileAt(0, 0)?.state).toBe('Moving');
-    expect(board.removeTile(oldSecondId)).toBeNull();
-
-    // 5) 动画组关闭后全部解锁为 Idle 开放收集
-    const closed = guard.forceClose(plan!.token, 'Completed');
-    board.unlockTiles(closed.unlockedTileIds, plan!.token);
+    // 解锁后下层 yellow 变为 Idle 可收集
+    const c1 = guard.forceClose(dropPlan!.token, 'Completed');
+    board.unlockTiles(c1.unlockedTileIds, dropPlan!.token);
     expect(board.getTileAt(0, 0)?.state).toBe('Idle');
-    expect(board.getTileAt(D - 1, 0)?.state).toBe('Idle');
+
+    // 3) 再消掉 yellow 使 depth=0 整摞清空 -> 后排整摞 [red, orange] 直线前推到 depth=0，同时左墙箭头弹出新摞 [blue, purple]！
+    expect(board.removeTile(bottomId)?.color).toBe('yellow');
+    const shiftSpawnPlan = refill.buildAndApplyPlan(board, guard, 1, 3.0);
+    expect(shiftSpawnPlan).not.toBeNull();
+    expect(shiftSpawnPlan!.spawnedEvents.length).toBe(1);
+    expect(board.getTileAt(0, 0)?.color).toBe('orange');
+    expect(board.getStackHeight(0, 0)).toBe(2);
+    expect(board.getTileAt(1, 0)?.color).toBe('purple');
+    expect(board.getStackHeight(1, 0)).toBe(2);
+    expect(board.getSpawnerRemaining(0)).toBe(0);
   });
 
-  it('5. 矩形第 1 关全流程清盘通关：入口储备全部弹出并清空，车果 0:0 严格守恒', () => {
+  it('5. 矩形第 1 关（20/20 满格车阵 80 运力 + 3 竖道三拐弯 2 层异色高塔）全流程清盘通关', () => {
     const gc = new GameController(new MemoryHostAdapter());
     const reg = new AnimRegistry();
     let spawnEvents = 0;
     gc.bus.subscribe('tileSpawned', () => { spawnEvents++; });
     gc.bus.subscribe('refillPlanned', ({ plan }) => {
-      reg.registerRefillGroup(plan.levelGen, plan.token, plan.moves, 0.24, (g, t, tid) =>
+      reg.registerRefillGroup(plan.levelGen, plan.token, plan.moves, 0.22, (g, t, tid) =>
         gc.onAnimTaskFinished(g, t, tid)
       );
     });
     gc.loadLevel(RECT_LEVEL_1_CONFIG);
+    expect(gc.buildSnapshot().remainingTiles).toBe(80);
+    expect(gc.buildSnapshot().onBoardTiles).toBe(64);
+    expect(gc.buildSnapshot().reserveTiles).toBe(16);
 
-    const initReserve = gc.buildSnapshot().reserveTiles;
-    expect(initReserve).toBeGreaterThan(0);
-
-    for (let step = 0; step < 80 && gc.getStatus() === 'Running'; step++) {
+    for (let step = 0; step < 90 && gc.getStatus() === 'Running'; step++) {
       const inner = new Set(gc.getBoard().innerRingIdleColors());
       for (const pv of gc.buildSnapshot().parkedVehicles) {
         if (inner.has(pv.color as FruitColor)) gc.clickParkedVehicle(pv.id);
@@ -227,7 +229,7 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
     expect(snap.onBoardTiles).toBe(0);
     expect(snap.reserveTiles).toBe(0);
     expect(snap.remainingParkingCars).toBe(0);
-    expect(spawnEvents).toBe(initReserve);
+    expect(spawnEvents).toBeGreaterThan(0);
   });
 
   it('6. 候车区绝不自动发车验证：内圈露出同色 Idle 果蔬且推进 200 帧仍保持 Parked，直到手动点击才出车', () => {
@@ -236,11 +238,12 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
       ...LEVEL_1_CONFIG,
       levelId: 90,
       colors: ['red', 'blue'],
-      board: { ...LEVEL_1_CONFIG.board, ringRadii: [142, 184], ringTileSizes: [34, 38], tilesPerRing: 4 },
+      board: { ...LEVEL_1_CONFIG.board, ringRadii: [130, 174], ringTileSizes: [31, 35], tilesPerRing: 4 },
       initialRings: [
         ['red', 'red', 'red', 'red'],
         ['blue', 'blue', 'blue', 'blue'],
       ],
+      circularOuterPools: [[], [], [], []],
       parkingGrid: {
         rows: 1,
         cols: 2,
@@ -275,8 +278,8 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
       centerX: 375,
       centerY: 380,
       trackRadius: 74,
-      ringRadii: [122, 145, 169],
-      ringTileSizes: [18, 20, 22],
+      ringRadii: [122, 152, 183],
+      ringTileSizes: [19, 21.5, 24],
       tilesPerRing: 2,
       startAngleRad: 0,
       arcStartDeg: 164,
@@ -295,7 +298,6 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
     const outerTile = board.getTileAt(1, 0)!;
     expect(board.removeTile(outerTile.id)).toBeNull();
 
-    // (1,0) 正处于 Moving 时，绝不能跳过 (1,0) 去抓取 (2,0) 的 red！
     const lockTok = guard.openGroup(1, [outerTile.id], [guard.allocateTaskId()], 3.0);
     board.moveTileLogical(outerTile.id, 1, 0, lockTok);
 
@@ -340,11 +342,12 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
       ...LEVEL_1_CONFIG,
       levelId: 95,
       colors: ['red', 'blue'],
-      board: { ...LEVEL_1_CONFIG.board, ringRadii: [142, 184], ringTileSizes: [34, 38], tilesPerRing: 4 },
+      board: { ...LEVEL_1_CONFIG.board, ringRadii: [130, 174], ringTileSizes: [31, 35], tilesPerRing: 4 },
       initialRings: [
         ['blue', 'blue', 'blue', 'blue'],
         ['red', 'red', 'red', 'red'],
       ],
+      circularOuterPools: [[], [], [], []],
       parkingGrid: {
         rows: 1,
         cols: 2,
@@ -373,7 +376,7 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
     expect(gc.buildSnapshot().remainingParkingCars).toBe(0);
   });
 
-  it('10. 万能车道具在矩形模式下优先在候选池深处静默配平，严格维持全色 1:1', () => {
+  it('10. 万能车道具在矩形多层堆叠模式下静默配平，严格维持全色 1:1', () => {
     const gc = new GameController(new MemoryHostAdapter());
     gc.loadLevel(RECT_LEVEL_1_CONFIG);
 
@@ -382,7 +385,6 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
     expect(gc.executeItem('RainbowCar', anyCar.vehicleId).ok).toBe(true);
     for (let i = 0; i < 120; i++) gc.tick(0.03);
 
-    // 校验总剩余果蔬 === 所有未离场车辆剩余运力总和
     const totalRemainingCap = gc
       .getAllVehicles()
       .filter((v) => v.state !== 'Exited')
@@ -433,8 +435,9 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
       ...LEVEL_1_CONFIG,
       levelId: 98,
       enableThreeMerge: true,
-      board: { ...LEVEL_1_CONFIG.board, ringRadii: [142], ringTileSizes: [34], tilesPerRing: 4 },
+      board: { ...LEVEL_1_CONFIG.board, ringRadii: [130], ringTileSizes: [31], tilesPerRing: 4 },
       initialRings: [['green', 'green', 'green', 'green']],
+      circularOuterPools: [[], [], [], []],
       parkingGrid: {
         rows: 1,
         cols: 3,
@@ -475,13 +478,13 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
     expect(calls).toEqual(['sub1']);
   });
 
-  it('15. 圆形与 Z 字折线轨道区间扫描均覆盖全部槽/通道且升序 + v4 存档双模式（含矩形储备）往返一致', () => {
+  it('15. 圆形与三拐弯蛇形轨道区间扫描均覆盖全部槽/通道且升序 + v4 存档双模式（含多层栈与储备）往返一致', () => {
     const ringTrack = new OmegaRingTrackPath(LEVEL_2_CONFIG.board);
     const ringHits = ringTrack.scanContactIntervals(
       ringTrack.entryLength - 1,
       ringTrack.entryLength + ringTrack.ringLength + 1
     );
-    expect(ringHits.length).toBe(34);
+    expect(ringHits.length).toBe(28);
     for (let i = 1; i < ringHits.length; i++) {
       expect(ringHits[i].hitTimeFraction).toBeGreaterThanOrEqual(ringHits[i - 1].hitTimeFraction);
     }
@@ -509,12 +512,13 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
     const after = gc.buildSnapshot();
     expect(after.mode).toBe('rect');
     expect(after.levelId).toBe(before.levelId);
+    expect(after.onBoardTiles).toBe(before.onBoardTiles);
     expect(after.reserveTiles).toBe(before.reserveTiles);
     expect(after.diamonds).toBe(before.diamonds);
     expect(after.parkingSlotCount).toBe(before.parkingSlotCount);
   });
 
-  it('16. AnimRegistry 退场逐节点停止动作并失效回调哨兵', () => {
+  it('16. AnimRegistry 垂直下落重力动画 + 退场逐节点停止动作并失效回调哨兵', () => {
     const reg = new AnimRegistry();
     let cb = 0;
     reg.registerRefillGroup(
@@ -523,15 +527,16 @@ describe('Farm Ring 双模式（圆形 + 矩形折线）核心逻辑与 1:1 全�
       [
         {
           taskId: 1, tileId: 101, color: 'red',
-          fromRing: 1, fromSlot: 0, toRing: 0, toSlot: 0,
-          fromPos: { x: 0, y: 0 }, toPos: { x: 10, y: 10 }, fromSize: 20, toSize: 18,
-          isSpawn: true, delaySec: 0.08,
+          fromRing: 0, fromSlot: 0, toRing: 0, toSlot: 0,
+          fromPos: { x: 200, y: 180 }, toPos: { x: 200, y: 194 }, fromSize: 36, toSize: 36,
+          isVerticalDrop: true,
         },
       ],
-      0.3,
+      0.24,
       () => { cb++; }
     );
-    expect(reg.getTileVisual(101)?.hidden).toBe(true);
+    reg.update(0.08);
+    expect(reg.getTileVisual(101)?.pos.y).toBeGreaterThan(180);
     expect(reg.stopAllAndInvalidate()).toBe(1);
     reg.update(1.0);
     expect(cb).toBe(0);

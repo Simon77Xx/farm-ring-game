@@ -98,8 +98,8 @@ export class GameApp {
     if (mIdx === 2) {
       this.renderer.showLevelIntro(
         isRect ? '🔥 矩形第 2 关 · 难度飙升！' : '🔥 圆形第 2 关 · 难度飙升！',
-        isRect ? '9 色 272 果 · Z 字折线 + 入口源源弹出' : '8 圈 9 色 272 颗果蔬 · 9×10 高密车阵',
-        2.3
+        isRect ? '三弯蛇道 · 4层异色高塔 · 满格9色车阵' : '满格9色车阵 · 6圈大果 + 外圈源源续补',
+        1.65
       );
     } else if (mIdx > 2) {
       this.renderer.showLevelIntro(`⚡ 第 ${mIdx} 关`, '新一轮 1:1 高密挑战开始', 2.0);
@@ -169,6 +169,7 @@ export class GameApp {
 
     this.core.bus.subscribe('vehicleDispatched', () => {
       this.sound.playDispatch();
+      this.renderer.dismissLevelIntro();
     }, isAlive);
 
     this.core.bus.subscribe('vehicleBlocked', (ev) => {

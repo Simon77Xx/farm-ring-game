@@ -10,6 +10,7 @@ export interface ActiveTileAnim {
   fromSize: number;
   toSize: number;
   isSpawn: boolean;
+  isVerticalDrop: boolean;
   delaySec: number;
   elapsed: number;
   duration: number;
@@ -20,11 +21,7 @@ export interface ActiveTileAnim {
 }
 
 /**
- * 逐节点动画注册表（逐节点动作清理、级联延迟与哨兵防护）：
- * - 精准追踪每一个果蔬节点的运行中补位/弹出动画，不依赖“停父层”；
- * - 支持 delaySec，呈现整齐的“先内层直落/前推 -> 外层跟落/入口弹出”视觉节奏；
- * - 取消、超时或场景退出时，逐节点停止动作并吸附至逻辑终态；
- * - 所有回调按值捕获场景生命周期哨兵 aliveBox，退场后绝不访问已销毁场景。
+ * 逐节点动画注册表（支持径向直落延迟、立体栈重力垂直下落、入口弹性弹出与退场哨兵防护）
  */
 export class AnimRegistry {
   private tasks = new Map<AnimTaskId, ActiveTileAnim>();
@@ -51,6 +48,13 @@ export class AnimRegistry {
 
       const delay = Math.max(0, m.delaySec ?? 0);
       const isSpawn = Boolean(m.isSpawn);
+      const isVerticalDrop = Boolean(m.isVerticalDrop);
+      const dur = isVerticalDrop
+        ? Math.max(0.14, durationSec * 0.72)
+        : isSpawn
+        ? Math.max(0.14, durationSec * 0.92)
+        : Math.max(0.12, durationSec);
+
       const anim: ActiveTileAnim = {
         levelGen,
         token,
@@ -61,9 +65,10 @@ export class AnimRegistry {
         fromSize: m.fromSize,
         toSize: m.toSize,
         isSpawn,
+        isVerticalDrop,
         delaySec: delay,
         elapsed: 0,
-        duration: Math.max(0.12, isSpawn ? durationSec * 0.92 : durationSec),
+        duration: dur,
         currentPos: { ...m.fromPos },
         currentSize: m.fromSize,
         hidden: isSpawn && delay > 0.001,
@@ -77,7 +82,6 @@ export class AnimRegistry {
     }
   }
 
-  /** 推进所有在播果蔬补位动画（接收与逻辑同步缩放的 scaledDt，暂停时完全冻结） */
   update(scaledDt: number): void {
     if (scaledDt <= 0 || this.tasks.size === 0) return;
     const finished: ActiveTileAnim[] = [];
@@ -91,18 +95,36 @@ export class AnimRegistry {
       anim.hidden = false;
       const moveElapsed = anim.elapsed - anim.delaySec;
       const rawT = Math.min(1, moveElapsed / anim.duration);
-      // 弹出新块用轻快 EaseOutBack 感，平移块用平稳 EaseOutCubic 严格直线
-      const ease = 1 - Math.pow(1 - rawT, 3);
-      anim.currentPos = {
-        x: anim.fromPos.x + (anim.toPos.x - anim.fromPos.x) * ease,
-        y: anim.fromPos.y + (anim.toPos.y - anim.fromPos.y) * ease,
-      };
-      if (anim.isSpawn) {
-        const pop = rawT < 0.75 ? ease : 1 + Math.sin(((rawT - 0.75) / 0.25) * Math.PI) * 0.08;
-        anim.currentSize = anim.fromSize + (anim.toSize - anim.fromSize) * Math.min(1.08, pop);
+
+      if (anim.isVerticalDrop) {
+        // 重力加速垂直坠落 + 轻微回弹感（Bounce）
+        let ease: number;
+        if (rawT < 0.72) {
+          const u = rawT / 0.72;
+          ease = u * u;
+        } else {
+          const u = (rawT - 0.72) / 0.28;
+          ease = 1 - Math.sin(u * Math.PI) * 0.14;
+        }
+        anim.currentPos = {
+          x: anim.fromPos.x + (anim.toPos.x - anim.fromPos.x) * ease,
+          y: anim.fromPos.y + (anim.toPos.y - anim.fromPos.y) * ease,
+        };
+        anim.currentSize = anim.toSize;
       } else {
-        anim.currentSize = anim.fromSize + (anim.toSize - anim.fromSize) * ease;
+        const ease = 1 - Math.pow(1 - rawT, 3);
+        anim.currentPos = {
+          x: anim.fromPos.x + (anim.toPos.x - anim.fromPos.x) * ease,
+          y: anim.fromPos.y + (anim.toPos.y - anim.fromPos.y) * ease,
+        };
+        if (anim.isSpawn) {
+          const pop = rawT < 0.75 ? ease : 1 + Math.sin(((rawT - 0.75) / 0.25) * Math.PI) * 0.08;
+          anim.currentSize = anim.fromSize + (anim.toSize - anim.fromSize) * Math.min(1.08, pop);
+        } else {
+          anim.currentSize = anim.fromSize + (anim.toSize - anim.fromSize) * ease;
+        }
       }
+
       if (rawT >= 1) {
         anim.currentPos = { ...anim.toPos };
         anim.currentSize = anim.toSize;
@@ -119,7 +141,6 @@ export class AnimRegistry {
     }
   }
 
-  /** 逐节点停止指定动画组并吸附到逻辑终态 */
   stopAndSnapGroup(token: AnimToken): number {
     let stopped = 0;
     for (const [taskId, anim] of Array.from(this.tasks.entries())) {
@@ -137,7 +158,6 @@ export class AnimRegistry {
     return stopped;
   }
 
-  /** 场景退场/切关清理：先令旧哨兵失效，再逐节点停止全部子节点动作 */
   stopAllAndInvalidate(): number {
     this.aliveBox.alive = false;
     const count = this.tasks.size;

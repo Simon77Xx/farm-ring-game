@@ -62,24 +62,26 @@ export interface CircularBoardConfig {
   arcSpanDeg?: number;
 }
 
-/** 矩形 / 折线模式中的单条水平果蔬通道 */
+/** 矩形 / 三拐弯蛇形模式中的单条水平果蔬通道 */
 export interface RectLaneConfig {
   laneIndex: number;
   row: number;
   side: 'left' | 'right';
-  /** 直接接触道路外轮廓的前排第 0 格 (depth=0) 中心坐标 */
+  /** 直接接触道路外轮廓的前排第 0 格 (depth=0) 地面中心坐标 */
   frontPos: Vec2;
-  /** 朝向道路的水平推进方向：左侧通道 +1 (向右)，右侧通道 -1 (向左) */
+  /** 朝向道路的水平推进方向：+1 向右，-1 向左 */
   pushDirX: 1 | -1;
-  /** 本通道场上可见的固定列数 */
+  /** 本通道场上可见的水平格数（1 或 2） */
   visibleDepth: number;
   /** 墙边入口箭头坐标 */
   spawnerPos: Vec2;
-  /** 是否有补充入口箭头 */
+  /** 是否靠外墙并配有三角形补充入口箭头 */
   hasSpawner: boolean;
+  /** 该通道面向哪一条竖直道路（0=左竖道, 1=中竖道, 2=右竖道），用于精确绑定接触弧长 */
+  roadCorridorIndex: number;
 }
 
-/** 矩形 / Z 字折线棋盘配置 */
+/** 矩形 / 三处 90° 拐弯蛇形道路 + 多层立体堆叠棋盘配置 */
 export interface RectBoardConfig {
   frameX: number;
   frameY: number;
@@ -89,14 +91,18 @@ export interface RectBoardConfig {
   tileSize: number;
   stepX: number;
   stepY: number;
+  /** 每层立体堆叠的纵向视觉抬高像素（z 轴高度间距） */
+  stackOffsetY: number;
+  /** 入口弹出新摞时的目标层高 */
+  spawnStackHeight: number;
   roadWidth: number;
-  /** 进场引道 -> Z 字折线收集段 -> 隧道离场段的关键折点 */
+  /** 左下隧道进场 -> 弯1(上) -> 弯2(顶U下) -> 弯3(底U上) -> 右上隧道出口 */
   roadWaypoints: Vec2[];
-  /** 圆角折弯半径 */
   cornerRadius: number;
-  /** 入口弧长占比/终点索引 */
   collectStartWaypointIndex: number;
   collectEndWaypointIndex: number;
+  /** 三条竖直道路的 [startDistRatio, endDistRatio] 或 waypoint 索引区间，用于无歧义绑定通道 */
+  corridorWaypointRanges: Array<[number, number]>;
   lanes: RectLaneConfig[];
 }
 
@@ -148,9 +154,7 @@ export interface DiamondPackage {
 
 export interface LevelConfig {
   levelId: number;
-  /** 棋盘玩法模式：circular（同心环）或 rect（矩形折线） */
   mode?: BoardMode;
-  /** 当前模式内的显示关号（1, 2, 3...） */
   modeLevelIndex?: number;
   name: string;
   subtitle: string;
@@ -158,12 +162,13 @@ export interface LevelConfig {
   /** 可选：候车区 3 辆同色自动合车开关（默认关闭） */
   enableThreeMerge?: boolean;
   colors: FruitColor[];
-  /** 圆形模式棋盘配置（矩形模式亦可留默认占位以兼容快照中心点） */
+  /** 圆形模式棋盘配置、初始可见环与最外圈续补储备队列 */
   board: CircularBoardConfig;
   initialRings: (FruitColor | null)[][];
-  /** 矩形折线模式棋盘配置与初始通道/入口候选池 */
+  circularOuterPools?: FruitColor[][];
+  /** 矩形三拐弯模式配置、初始立体多层栈 [lane][depth][bottom..top] 与外墙箭头储备队列 */
   rectBoard?: RectBoardConfig;
-  initialRectLanes?: (FruitColor | null)[][];
+  initialRectStacks?: FruitColor[][][];
   rectSpawnerPools?: FruitColor[][];
   vehicleSpecs: VehicleSpecConfig;
   capacity: CapacityConfig;
@@ -180,10 +185,12 @@ export interface TileModel {
   color: FruitColor;
   state: TileState;
   lockToken: AnimToken;
-  /** 圆形模式：圈号 (0=最内圈)；矩形模式：距道路深度 (0=直接接触道路) */
+  /** 圆形模式：圈号 (0=最内圈)；矩形模式：距道路水平深度 (0=直接接触道路) */
   ring: number;
-  /** 圆形模式：角槽索引；矩形模式：水平通道 laneIndex */
+  /** 圆形模式：角槽索引；矩形模式：通道 laneIndex */
   slot: number;
+  /** 矩形模式：在同一格位竖直栈中的层高 (0=最底层, 越大越靠顶)；圆形模式恒为 0 */
+  stackLevel: number;
   logicalPos: Vec2;
   targetSize: number;
 }
@@ -223,9 +230,10 @@ export interface TileMoveStep {
   toPos: Vec2;
   fromSize: number;
   toSize: number;
-  /** true 表示由矩形模式入口箭头新弹出的果蔬，false/undefined 表示已有块直线平移 */
+  /** true 表示由入口箭头或最外圈储备新弹入的果蔬 */
   isSpawn?: boolean;
-  /** 逐层/弹出微延迟（秒），呈现整齐的依次掉落与先推后弹节奏 */
+  /** true 表示同格立体栈顶层被消后，下层果蔬触发重力垂直下落动画 */
+  isVerticalDrop?: boolean;
   delaySec?: number;
 }
 
@@ -241,11 +249,11 @@ export interface GameRuntimeSnapshot {
   modeLevelIndex: number;
   levelGen: number;
   status: GameStatus;
-  /** 总剩余果蔬数（= 场上活跃果蔬 + 矩形入口候选池储备） */
+  /** 总剩余果蔬数（= 场上活跃果蔬 + 储备队列果蔬） */
   remainingTiles: number;
-  /** 当前场上可见的活跃果蔬数 */
+  /** 当前场上可见的活跃果蔬数（矩形含各格立体叠高全层数） */
   onBoardTiles: number;
-  /** 入口箭头候选池剩余未弹出储备数（圆形模式恒为 0） */
+  /** 外圈/入口箭头待续补的储备果蔬数 */
   reserveTiles: number;
   totalInitialTiles: number;
   remainingParkingCars: number;

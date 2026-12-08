@@ -7,12 +7,13 @@ export interface ValidationReport {
   errors: string[];
   warnings: string[];
   colorBalance: Record<string, { fruits: number; vehicleCapacity: number }>;
+  parkingOccupancyRatio: number;
 }
 
 /**
- * 关卡加载前双层校验器（支持圆形 & 矩形折线双模式）：
+ * 关卡加载前双层校验器（支持圆形含外圈储备 & 矩形三弯多层不同色栈）：
  * - 第一层：检查几何间距、轨道零穿模净距、停车场无越界无重叠；
- * - 第二层：分色精确校验“场上果蔬 + 入口候选池储备 === 车辆总容量”（严格 1:1），并验证停车场无互锁死环。
+ * - 第二层：分色精确校验“场上全层果蔬 + 全部储备 === 车辆总运力”（严格 1:1），并验证停车场无死锁。
  */
 export class LevelValidator {
   static validate(cfg: LevelConfig): ValidationReport {
@@ -28,19 +29,19 @@ export class LevelValidator {
 
     if (mode === 'rect') {
       const rb = cfg.rectBoard;
-      const lanesData = cfg.initialRectLanes;
+      const stacksData = cfg.initialRectStacks;
       const poolsData = cfg.rectSpawnerPools ?? [];
-      if (!rb || !lanesData) {
-        errors.push('矩形模式缺少 rectBoard 或 initialRectLanes 配置');
+      if (!rb || !stacksData) {
+        errors.push('矩形模式缺少 rectBoard 或 initialRectStacks 配置');
       } else {
-        if (rb.lanes.length !== lanesData.length) {
-          errors.push(`rectBoard.lanes(${rb.lanes.length}) 与 initialRectLanes(${lanesData.length}) 长度不一致`);
+        if (rb.lanes.length !== stacksData.length) {
+          errors.push(`rectBoard.lanes(${rb.lanes.length}) 与 initialRectStacks(${stacksData.length}) 长度不一致`);
         }
         const poly = new PolylineTrackPath(rb);
         const minSafeCenterDist = rb.roadWidth / 2 + rb.tileSize / 2 + 2;
         for (let li = 0; li < rb.lanes.length; li++) {
           const lane = rb.lanes[li];
-          const row = lanesData[li] ?? [];
+          const laneStacks = stacksData[li] ?? [];
           for (let d = 0; d < lane.visibleDepth; d++) {
             const cx = lane.frontPos.x - lane.pushDirX * d * rb.stepX;
             const cy = lane.frontPos.y;
@@ -50,8 +51,8 @@ export class LevelValidator {
                 `矩形通道 ${li} 深度 ${d} (${cx.toFixed(1)},${cy.toFixed(1)}) 距道路中心仅 ${dist.toFixed(1)}px < ${minSafeCenterDist.toFixed(1)}px，存在压线风险`
               );
             }
-            const col = row[d];
-            if (col) addFruit(col);
+            const st = laneStacks[d] ?? [];
+            for (const col of st) addFruit(col);
           }
           const pool = poolsData[li] ?? [];
           if (pool.length > 0 && !lane.hasSpawner) {
@@ -105,23 +106,31 @@ export class LevelValidator {
           if (col) addFruit(col);
         }
       }
+      for (const pool of cfg.circularOuterPools ?? []) {
+        for (const col of pool) addFruit(col);
+      }
     }
 
     let nextId = 1;
     let source: ParkingJamSource | null = null;
+    let occupiedCells = 0;
+    const totalGridCells = Math.max(1, cfg.parkingGrid.rows * cfg.parkingGrid.cols);
     try {
       source = new ParkingJamSource(cfg.parkingGrid, cfg.vehicleSpecs, () => nextId++);
       for (const car of cfg.parkingGrid.cars) {
-        const cap = cfg.vehicleSpecs[car.size].capacity;
+        const spec = cfg.vehicleSpecs[car.size];
+        occupiedCells += spec.footprint;
         if (!colorBalance[car.color]) colorBalance[car.color] = { fruits: 0, vehicleCapacity: 0 };
-        colorBalance[car.color].vehicleCapacity += cap;
+        colorBalance[car.color].vehicleCapacity += spec.capacity;
       }
     } catch (e) {
       errors.push(`停车场配置非法: ${(e as Error).message}`);
     }
 
+    const parkingOccupancyRatio = occupiedCells / totalGridCells;
+
     if (errors.length > 0) {
-      return { verdict: 'InvalidConfig', errors, warnings, colorBalance };
+      return { verdict: 'InvalidConfig', errors, warnings, colorBalance, parkingOccupancyRatio };
     }
 
     for (const [color, stat] of Object.entries(colorBalance)) {
@@ -156,6 +165,7 @@ export class LevelValidator {
       errors,
       warnings,
       colorBalance,
+      parkingOccupancyRatio,
     };
   }
 }

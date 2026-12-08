@@ -19,7 +19,6 @@ export interface ITrackPath {
   scanContactIntervals(prevDist: number, currDist: number): ContactHit[];
 }
 
-/** 将切线角度（屏幕坐标系：+X 为 0°，顺时针为正）映射到官方 8 方向精灵帧 */
 export function angleDegToDir8(deg: number): Dir8 {
   const norm = ((deg % 360) + 360) % 360;
   if (norm >= 337.5 || norm < 22.5) return 'R';
@@ -32,11 +31,6 @@ export function angleDegToDir8(deg: number): Dir8 {
   return 'UR';
 }
 
-/**
- * 100% 贴合 `track_omega.png` 灰度路面中心线的参数化轨道：
- * - 图像 (1414×658) 实测：拱心 (697.5, 271.0)，路面中心半径 R_img = 207.0，路宽 W_img = 125.0；
- * - 进场段 -> 圆拱收集段 -> 右下离场段，全程沿路面正中行驶不穿模。
- */
 export const TRACK_IMG_CENTER_X = 697.5;
 export const TRACK_IMG_CENTER_Y = 271.0;
 export const TRACK_IMG_RADIUS = 207.0;
@@ -219,13 +213,10 @@ export class OmegaRingTrackPath implements ITrackPath {
   }
 }
 
-/**
- * 构建带圆角平滑倒角的折线采样点表（供 PolylineTrackPath 与零穿模网格生成器共享）
- */
 export function buildRoundedPolylinePoints(
   waypoints: Vec2[],
   cornerRadius: number,
-  arcSteps = 14
+  arcSteps = 12
 ): { points: Vec2[]; cumDist: number[]; waypointDist: number[] } {
   if (waypoints.length < 2) {
     const p = waypoints[0] ?? { x: 0, y: 0 };
@@ -249,7 +240,7 @@ export function buildRoundedPolylinePoints(
     cum.push(cum[cum.length - 1] + seg);
   };
 
-  const pushLine = (a: Vec2, b: Vec2, stepPx = 6) => {
+  const pushLine = (a: Vec2, b: Vec2, stepPx = 5) => {
     const len = Math.hypot(b.x - a.x, b.y - a.y);
     const n = Math.max(1, Math.ceil(len / stepPx));
     for (let i = 1; i <= n; i++) {
@@ -271,9 +262,8 @@ export function buildRoundedPolylinePoints(
     const lenIn = Math.hypot(vIn.x, vIn.y);
     const lenOut = Math.hypot(vOut.x, vOut.y);
 
-    // 若两段几乎共线则不倒角
     const dot = lenIn > 1e-4 && lenOut > 1e-4 ? (vIn.x * vOut.x + vIn.y * vOut.y) / (lenIn * lenOut) : 1;
-    const r = dot > 0.992 ? 0 : Math.min(cornerRadius, lenIn * 0.42, lenOut * 0.42);
+    const r = dot > 0.992 ? 0 : Math.min(cornerRadius, lenIn * 0.44, lenOut * 0.44);
 
     if (r < 2) {
       pushLine(curr, p);
@@ -306,9 +296,9 @@ export function buildRoundedPolylinePoints(
 }
 
 /**
- * 矩形 / Z 字折线圆角参数化轨道：
- * - 右下进场 -> 平滑 Z 字折线收集段（自动圆角转弯）-> 右上隧道离场；
- * - 为每条水平果蔬通道 laneIndex 预计算收集段上距离其前排第 0 格最近的精确弧长 contactDist。
+ * 矩形三处 90° 拐弯 3 竖道蛇形参数化轨道：
+ * - 左下隧道进场 -> 拐弯1(上行竖道1) -> 拐弯2(顶部U弯下行竖道2) -> 拐弯3(底部U弯上行竖道3) -> 右上隧道离场；
+ * - 每条通道按其所属竖直道路 corridorWaypointRanges 精准匹配最近接触弧长，绝不串道误收集。
  */
 export class PolylineTrackPath implements ITrackPath {
   readonly entryLength: number;
@@ -320,12 +310,14 @@ export class PolylineTrackPath implements ITrackPath {
 
   readonly points: Vec2[];
   readonly cumDist: number[];
+  readonly waypointDist: number[];
   private readonly laneContactDists: number[];
 
   constructor(cfg: RectBoardConfig) {
-    const built = buildRoundedPolylinePoints(cfg.roadWaypoints, cfg.cornerRadius, 16);
+    const built = buildRoundedPolylinePoints(cfg.roadWaypoints, cfg.cornerRadius, 12);
     this.points = built.points;
     this.cumDist = built.cumDist;
+    this.waypointDist = built.waypointDist;
     this.totalLength = built.cumDist[built.cumDist.length - 1] ?? 1;
 
     const sIdx = Math.max(0, Math.min(cfg.roadWaypoints.length - 1, cfg.collectStartWaypointIndex));
@@ -335,13 +327,16 @@ export class PolylineTrackPath implements ITrackPath {
     this.ringLength = Math.max(1, collectEnd - this.entryLength);
     this.exitLength = Math.max(0, this.totalLength - collectEnd);
 
-    // 预计算每条水平通道直接接触道路外轮廓的精确命中弧长
     this.laneContactDists = cfg.lanes.map((lane) => {
-      let bestDist = this.entryLength + 1;
+      const range = cfg.corridorWaypointRanges[lane.roadCorridorIndex];
+      const minD = range ? built.waypointDist[range[0]] : this.entryLength;
+      const maxD = range ? built.waypointDist[range[1]] : collectEnd;
+
+      let bestDist = (minD + maxD) / 2;
       let bestSq = Infinity;
       for (let i = 0; i < this.points.length; i++) {
         const d = this.cumDist[i];
-        if (d < this.entryLength || d > collectEnd) continue;
+        if (d < minD || d > maxD) continue;
         const p = this.points[i];
         const dx = p.x - lane.frontPos.x;
         const dy = p.y - lane.frontPos.y;
@@ -351,7 +346,6 @@ export class PolylineTrackPath implements ITrackPath {
           bestDist = d;
         }
       }
-      // 钳位至 (entryLength, collectEnd) 严格内部，确保单圈完整扫描命中
       return Math.max(this.entryLength + 0.5, Math.min(collectEnd - 0.5, bestDist));
     });
   }
@@ -363,7 +357,6 @@ export class PolylineTrackPath implements ITrackPath {
       return { pos: this.points[0] ?? { x: 0, y: 0 }, tangentDeg: 0, dir8: 'R', phase: 'ring' };
     }
 
-    // 二分查找所在采样段
     let lo = 0;
     let hi = n - 2;
     while (lo < hi) {
@@ -382,7 +375,6 @@ export class PolylineTrackPath implements ITrackPath {
       y: p0.y + (p1.y - p0.y) * t,
     };
 
-    // 使用前后小窗口计算平滑切线，避免 8 方向帧在转角抖动
     const prevIdx = Math.max(0, lo - 2);
     const nextIdx = Math.min(n - 1, lo + 3);
     const pa = this.points[prevIdx];
@@ -416,7 +408,6 @@ export class PolylineTrackPath implements ITrackPath {
     return hits;
   }
 
-  /** 返回某点到整个折线道路中心线的最短欧氏距离（用于严格零穿模净距校验） */
   distanceToRoad(p: Vec2): number {
     let bestSq = Infinity;
     for (let i = 0; i < this.points.length; i++) {
