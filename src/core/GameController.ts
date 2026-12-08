@@ -1,5 +1,10 @@
 import { AnimLockGuard } from './AnimLockGuard';
-import { BoardModel, RadialStraightRefillStrategy } from './BoardModel';
+import {
+  BoardModel,
+  RingRadialColumnRefillStrategy,
+  type IBoardModel,
+  type IBoardRefillStrategy,
+} from './BoardModel';
 import {
   ColumnQueueSource,
   ParkingJamSource,
@@ -8,10 +13,9 @@ import {
 } from './DispatchSource';
 import { EventBus } from './EventBus';
 import { BrowserHostAdapter, type IGameHostAdapter } from './HostAdapter';
-import type { IBoardModel, IRefillStrategy } from './IBoardModel';
 import { DIAMOND_PACKAGES, ItemController } from './ItemController';
 import { ParkingSlotModel } from './ParkingSlotModel';
-import { RectBoardModel, RectLineRefillStrategy } from './RectBoardModel';
+import { RectBoardModel, RectLaneRefillStrategy } from './RectBoardModel';
 import { GameStateSerializer, type SerializedGameState } from './Serializer';
 import { DefaultStateEvaluator, type IGameStateEvaluator } from './StateEvaluator';
 import { OmegaRingTrackPath, PolylineTrackPath, type ITrackPath } from './TrackPath';
@@ -19,6 +23,7 @@ import type {
   AnimEndReason,
   AnimTaskId,
   AnimToken,
+  BoardMode,
   CapacityPolicy,
   EventMap,
   FruitColor,
@@ -64,12 +69,13 @@ export class GameController {
   readonly host: IGameHostAdapter;
 
   private config!: LevelConfig;
+  private mode: BoardMode = 'circular';
   private board!: IBoardModel;
   private track!: ITrackPath;
   private parkingSlots!: ParkingSlotModel;
   private dispatchSource!: IDispatchSource;
   private itemCtrl!: ItemController;
-  private refillStrategy!: IRefillStrategy;
+  private refillStrategy: IBoardRefillStrategy = new RingRadialColumnRefillStrategy();
   private evaluator: IGameStateEvaluator = new DefaultStateEvaluator();
 
   private vehicles = new Map<VehicleId, VehicleModel>();
@@ -103,8 +109,11 @@ export class GameController {
     this.levelGen++;
     this.animLock.setLevelGeneration(this.levelGen);
 
+    this.mode = cfg.mode ?? 'circular';
     this.config = {
       ...cfg,
+      mode: this.mode,
+      modeLevelIndex: cfg.modeLevelIndex ?? (this.mode === 'rect' ? Math.max(1, cfg.levelId - 100) : cfg.levelId),
       capacity: {
         ...cfg.capacity,
         policy: policyOverride ?? cfg.capacity.policy,
@@ -124,19 +133,19 @@ export class GameController {
     this.selectionMode = 'none';
     this.rngSeed = 202600 + cfg.levelId * 97;
 
-    if (this.config.boardMode === 'rect' && this.config.rectBoard) {
-      const rb = this.config.rectBoard;
+    if (this.mode === 'rect' && this.config.rectBoard && this.config.initialRectLanes) {
       this.board = new RectBoardModel(
-        rb,
-        this.config.initialRectLanes ?? rb.lanes.map((l) => Array(l.cells).fill(null)),
-        this.config.initialRectReserves ?? rb.lanes.map(() => [])
+        this.config.rectBoard,
+        this.config.initialRectLanes,
+        this.config.rectSpawnerPools ?? []
       );
-      this.track = new PolylineTrackPath(rb);
-      this.refillStrategy = new RectLineRefillStrategy();
+      this.track = new PolylineTrackPath(this.config.rectBoard);
+      this.refillStrategy = new RectLaneRefillStrategy();
     } else {
+      this.mode = 'circular';
       this.board = new BoardModel(this.config.board, this.config.initialRings);
       this.track = new OmegaRingTrackPath(this.config.board);
-      this.refillStrategy = new RadialStraightRefillStrategy();
+      this.refillStrategy = new RingRadialColumnRefillStrategy();
     }
 
     this.parkingSlots = new ParkingSlotModel(
@@ -187,6 +196,7 @@ export class GameController {
     this.host.onModuleMounted(this.config.levelId);
     this.bus.publish('levelLoaded', {
       levelId: this.config.levelId,
+      mode: this.mode,
       levelGen: this.levelGen,
       config: this.config,
     });
@@ -199,6 +209,7 @@ export class GameController {
   }
 
   getConfig(): LevelConfig { return this.config; }
+  getMode(): BoardMode { return this.mode; }
   getBoard(): IBoardModel { return this.board; }
   getTrack(): ITrackPath { return this.track; }
   getParkingSlots(): ParkingSlotModel { return this.parkingSlots; }
@@ -247,7 +258,7 @@ export class GameController {
 
   getVipSlotWorldPos(idx = 0): Vec2 {
     const base = this.layoutRects.vipAreaCenter;
-    return { x: base.x + idx * 14, y: base.y };
+    return { x: base.x + idx * 10, y: base.y };
   }
 
   // ------------------ 临时扩位、转发/广告解锁与钻石商店 ------------------
@@ -632,7 +643,10 @@ export class GameController {
     return true;
   }
 
-  /** 候车区纯手动点击发车（不自动发车，无绿色提示） */
+  /**
+   * 玩家手动点击候车槽（或 VIP 专属车位）车辆发车上轨：
+   * - 候车区绝不自动发车，完全由玩家自主判断并手动点击。
+   */
   clickParkedVehicle(vehicleId: VehicleId): { ok: boolean; reason: string } {
     if (this.status !== 'Running') return { ok: false, reason: 'game_not_running' };
     const v = this.vehicles.get(vehicleId);
@@ -828,12 +842,10 @@ export class GameController {
     }
     const slotIdx = this.parkingSlots.occupyEmpty(v.id);
     if (slotIdx < 0) {
-      if (this.vipSlots.length < this.maxVipSlots) {
+      if (v.isVip && this.vipSlots.length < this.maxVipSlots) {
         this.startEnteringVipParking(v);
       } else {
-        v.state = 'OnTrack';
-        v.trackDist = this.track.entryLength;
-        v.prevTrackDist = this.track.entryLength;
+        this.reloopVehicleOnTrack(v);
       }
       return;
     }
@@ -856,10 +868,31 @@ export class GameController {
     v.transitionProgress = 0;
   }
 
+  private reloopVehicleOnTrack(v: VehicleModel): void {
+    let minOtherDist = Infinity;
+    for (const other of this.vehicles.values()) {
+      if (other.id !== v.id && other.state === 'OnTrack') {
+        if (other.trackDist < minOtherDist) minOtherDist = other.trackDist;
+      }
+    }
+    const baseDist = this.track.entryLength;
+    const safeDist =
+      minOtherDist < baseDist + this.config.minVehicleGap
+        ? Math.max(-this.config.minVehicleGap * 2, minOtherDist - this.config.minVehicleGap)
+        : baseDist;
+    v.state = 'OnTrack';
+    v.trackDist = safeDist;
+    v.prevTrackDist = safeDist;
+    const loopPose = this.track.sample(Math.max(0, v.trackDist));
+    v.worldPos = loopPose.pos;
+    v.dir8 = loopPose.dir8;
+  }
+
   private stepOnTrackVehicles(dt: number): void {
+    // 严格按轨道空间位置 trackDist 降序排序防追尾（避免领头车回绕起点后反锁中段车辆！）
     const onTrack = Array.from(this.vehicles.values())
       .filter((v) => v.state === 'OnTrack')
-      .sort((a, b) => b.routeProgress - a.routeProgress || a.id - b.id);
+      .sort((a, b) => b.trackDist - a.trackDist || b.routeProgress - a.routeProgress || a.id - b.id);
 
     const stepDist = this.config.vehicleSpeed * dt;
     const ringEnd = this.track.entryLength + this.track.ringLength;
@@ -874,7 +907,6 @@ export class GameController {
       const delta = nextDist - v.trackDist;
       v.trackDist = nextDist;
       v.routeProgress += delta;
-      frontDist = v.trackDist;
 
       const pose = this.track.sample(Math.max(0, v.trackDist));
       v.worldPos = pose.pos;
@@ -892,12 +924,11 @@ export class GameController {
           const hadGain = (v.collectedThisLoop ?? 0) > 0;
           v.stalledLoops = hadGain ? 0 : (v.stalledLoops ?? 0) + 1;
           v.collectedThisLoop = 0;
-          v.trackDist = this.track.entryLength;
-          v.prevTrackDist = this.track.entryLength;
-          const loopPose = this.track.sample(v.trackDist);
-          v.worldPos = loopPose.pos;
-          v.dir8 = loopPose.dir8;
+          this.reloopVehicleOnTrack(v);
         }
+        // 该车已离场/进槽/回绕到队尾，不再作为后方车辆的 frontDist 阻挡者
+      } else {
+        frontDist = v.trackDist;
       }
     }
   }
@@ -913,6 +944,7 @@ export class GameController {
       const hits = this.track.scanContactIntervals(v.prevTrackDist, v.trackDist);
       for (const hit of hits) {
         if (v.remaining <= 0) break;
+        // 严格只消除临路第 0 层 (圆形 ring=0 / 矩形 depth=0) 且 Idle 的果蔬
         const tile = this.board.getTileAt(0, hit.slotIndex);
         if (!tile || tile.state !== 'Idle') continue;
         if (v.color !== 'rainbow' && tile.color !== v.color) continue;
@@ -960,12 +992,14 @@ export class GameController {
       this.config.animTimeoutSec
     );
     if (!plan) return;
+    for (const sp of plan.spawnedEvents) {
+      this.bus.publish('tileSpawned', sp);
+    }
     this.bus.publish('refillPlanned', {
       plan: {
         levelGen: this.levelGen,
         token: plan.token,
         moves: plan.moves,
-        spawns: plan.spawns,
       },
     });
   }
@@ -1084,12 +1118,13 @@ export class GameController {
 
     return {
       levelId: this.config.levelId,
+      mode: this.mode,
+      modeLevelIndex: this.config.modeLevelIndex ?? 1,
       levelGen: this.levelGen,
-      boardMode: this.board.mode,
       status: this.status,
       remainingTiles: this.board.remainingCount(),
-      visibleRemainingTiles: this.board.visibleRemainingCount(),
-      reserveRemainingTiles: this.board.reserveRemainingCount(),
+      onBoardTiles: this.board.onBoardCount(),
+      reserveTiles: this.board.reserveCount(),
       totalInitialTiles: this.board.totalInitialTiles,
       remainingParkingCars: this.dispatchSource.listCars().length,
       innerRingColors: innerColors,
@@ -1127,7 +1162,7 @@ export class GameController {
     }
   }
 
-  // ------------------ 存档与读档 ------------------
+  // ------------------ 存档与读档 (v4 双模式) ------------------
 
   exportSave(): SerializedGameState {
     const vehiclesSnap = Array.from(this.vehicles.values()).map((v) => ({
@@ -1142,6 +1177,7 @@ export class GameController {
       version: 4,
       savedAt: Date.now(),
       levelId: this.config.levelId,
+      mode: this.mode,
       policy: this.config.capacity.policy,
       speedScale: this.speedScale,
       elapsedSec: this.elapsedSec,
@@ -1150,7 +1186,7 @@ export class GameController {
       diamonds: this.diamonds,
       nextVehicleId: this.nextVehicleId,
       nextRouteProgress: this.nextRouteProgress,
-      boardData: this.board.serializeBoard(),
+      boardData: this.board.serialize(),
       vehicles: vehiclesSnap,
       parkingSlots: this.parkingSlots.serialize().slots,
       vipSlots: this.vipSlots.slice(),
@@ -1170,7 +1206,7 @@ export class GameController {
     const baseCfg = levelResolver(state.levelId);
     if (!baseCfg) return false;
     this.loadLevel(baseCfg, state.policy);
-    this.board.restoreBoard(state.boardData);
+    this.board.restore(state.boardData);
     this.parkingSlots.restore(state.parkingSlots);
     this.vipSlots = state.vipSlots.slice();
     this.dispatchSource.restore(state.dispatchData);
@@ -1197,6 +1233,7 @@ export class GameController {
 
     this.bus.publish('stateRestored', {
       levelId: this.config.levelId,
+      mode: this.mode,
       levelGen: this.levelGen,
     });
     return true;

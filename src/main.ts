@@ -1,3 +1,4 @@
+import type { BoardMode } from './core/types';
 import { GameApp } from './view/GameApp';
 
 declare global {
@@ -15,9 +16,10 @@ if (params.get('capture') === '1') {
   document.body.classList.add('capture-mode');
 }
 const modeParam = params.get('mode');
-const defaultLv = modeParam === 'rect' ? 101 : 1;
-const initLv = Math.max(1, Number(params.get('level') ?? String(defaultLv)) || defaultLv);
+const initMode: BoardMode | undefined =
+  modeParam === 'rect' ? 'rect' : modeParam === 'circular' ? 'circular' : undefined;
+const initLv = Math.max(1, Number(params.get('level') ?? '1') || 1);
 
-app.mount(initLv).catch((err) => {
+app.mount(initLv, initMode).catch((err) => {
   console.error('Game mount failed:', err);
 });

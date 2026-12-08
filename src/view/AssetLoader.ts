@@ -8,15 +8,15 @@ import {
 } from '../config/themeConfig';
 import type { Dir8, FruitColor, VehicleColor, VehicleSize } from '../core/types';
 
-export interface SpriteRegion {
-  img: HTMLImageElement;
+export interface SpriteFrame {
+  image: HTMLImageElement;
   sx: number;
   sy: number;
   sw: number;
   sh: number;
 }
 
-interface AtlasFrameEntry {
+interface AtlasFrameJson {
   sheet: VehicleSize;
   x: number;
   y: number;
@@ -24,94 +24,63 @@ interface AtlasFrameEntry {
   h: number;
 }
 
-interface CarsAtlasManifest {
+interface CarsAtlasJson {
   sheets: Record<VehicleSize, string>;
-  frames: Record<string, AtlasFrameEntry>;
+  frames: Record<string, AtlasFrameJson>;
 }
 
-const ATLAS_JSON_URL = './assets/atlas/cars_atlas.json';
+const CARS_ATLAS_URL = './assets/atlas/cars_atlas.json';
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((r) => setTimeout(r, ms));
 }
 
+async function loadImageWithRetry(url: string, retries = 3): Promise<HTMLImageElement | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const targetUrl = attempt === 0 ? url : `${url}${url.includes('?') ? '&' : '?'}r=${attempt}`;
+    const img = await new Promise<HTMLImageElement | null>((resolve) => {
+      const el = new Image();
+      el.decoding = 'async';
+      el.onload = () => resolve(el.naturalWidth > 0 && el.naturalHeight > 0 ? el : null);
+      el.onerror = () => resolve(null);
+      el.src = targetUrl;
+    });
+    if (img) return img;
+    if (attempt < retries) {
+      await sleep(220 * Math.pow(2, attempt));
+    }
+  }
+  return null;
+}
+
+async function fetchJsonWithRetry<T>(url: string, retries = 2): Promise<T | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const resp = await fetch(url);
+      if (resp.ok) {
+        return (await resp.json()) as T;
+      }
+    } catch {
+      // ignore and retry
+    }
+    if (attempt < retries) {
+      await sleep(200 * (attempt + 1));
+    }
+  }
+  return null;
+}
+
+/**
+ * 统一资源加载器（图集优先 + 自动重试 + 分批散图兜底）：
+ * - 默认加载 3 张车模雪碧图 (cars_S/M/L.png) + cars_atlas.json，将启动期请求数从 250 个降至 14 个；
+ * - 彻底避免 CDN/代理高并发丢包导致 L 号大车缺失回退纯色块；
+ * - 若单张图集异常，自动按 8 并发限流回退加载对应尺寸的单帧 PNG。
+ */
 export class AssetLoader {
-  private images = new Map<string, HTMLImageElement>();
-  private atlasSheets = new Map<VehicleSize, HTMLImageElement>();
-  private atlasFrames = new Map<string, AtlasFrameEntry>();
-  private inflightUrls = new Set<string>();
-  private failedCooldown = new Map<string, number>();
+  private trackImg?: HTMLImageElement;
+  private fruitImgs = new Map<FruitColor, HTMLImageElement>();
+  private carFrames = new Map<string, SpriteFrame>();
   private loaded = false;
-
-  private async loadImageOnce(url: string): Promise<HTMLImageElement> {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error(`Failed to load image: ${url}`));
-      img.src = url;
-    });
-  }
-
-  private async loadImageWithRetry(url: string, retries = 3): Promise<HTMLImageElement | null> {
-    const delays = [200, 500, 1000];
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      const reqUrl = attempt === 0 ? url : `${url}${url.includes('?') ? '&' : '?'}r=${attempt}`;
-      try {
-        return await this.loadImageOnce(reqUrl);
-      } catch {
-        if (attempt < retries) {
-          await sleep(delays[Math.min(attempt, delays.length - 1)]);
-        }
-      }
-    }
-    return null;
-  }
-
-  private async runWithConcurrency<T>(
-    items: T[],
-    concurrency: number,
-    worker: (item: T) => Promise<void>
-  ): Promise<void> {
-    let cursor = 0;
-    const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-      while (cursor < items.length) {
-        const idx = cursor++;
-        await worker(items[idx]);
-      }
-    });
-    await Promise.all(runners);
-  }
-
-  private async loadAtlasManifest(): Promise<CarsAtlasManifest | null> {
-    const delays = [200, 500, 1000];
-    for (let attempt = 0; attempt <= 2; attempt++) {
-      try {
-        const url = attempt === 0 ? ATLAS_JSON_URL : `${ATLAS_JSON_URL}?r=${attempt}`;
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        return (await resp.json()) as CarsAtlasManifest;
-      } catch {
-        if (attempt < 2) await sleep(delays[attempt]);
-      }
-    }
-    return null;
-  }
-
-  private async loadSingleCarFallback(size: VehicleSize): Promise<void> {
-    const items: Array<{ key: string; url: string }> = [];
-    for (const d of ALL_DIRS) {
-      for (const c of ALL_VEHICLE_COLORS) {
-        items.push({
-          key: `car:${size}:${d}:${c}`,
-          url: getCarAssetUrl(size, d, c),
-        });
-      }
-    }
-    await this.runWithConcurrency(items, 8, async ({ key, url }) => {
-      const img = await this.loadImageWithRetry(url, 3);
-      if (img) this.images.set(key, img);
-    });
-  }
 
   async loadAll(onProgress?: (ratio: number) => void): Promise<void> {
     if (this.loaded) {
@@ -119,114 +88,147 @@ export class AssetLoader {
       return;
     }
 
-    const manifest = await this.loadAtlasManifest();
-    const baseEntries: Array<{ key: string; url: string }> = [
-      { key: 'track', url: TRACK_ASSET_URL },
-    ];
-    for (const [color, url] of Object.entries(FRUIT_ASSET_MAP)) {
-      baseEntries.push({ key: `fruit:${color}`, url });
-    }
-
-    const totalSteps =
-      baseEntries.length + (manifest ? ALL_SIZES.length + 1 : ALL_SIZES.length * ALL_DIRS.length * ALL_VEHICLE_COLORS.length);
-    let done = 0;
-    const tickProgress = () => {
-      done++;
-      onProgress?.(Math.min(1, done / Math.max(1, totalSteps)));
+    const fruitEntries = Object.entries(FRUIT_ASSET_MAP) as Array<[FruitColor, string]>;
+    // 1 track + 9 fruits + 1 atlas json + 3 atlas sheets = 14 primary units
+    const totalUnits = 1 + fruitEntries.length + 1 + ALL_SIZES.length;
+    let doneUnits = 0;
+    const bump = () => {
+      doneUnits = Math.min(totalUnits, doneUnits + 1);
+      onProgress?.(doneUnits / totalUnits);
     };
 
-    if (manifest) {
-      for (const [k, frame] of Object.entries(manifest.frames)) {
-        this.atlasFrames.set(k, frame);
-      }
-      tickProgress();
-    }
-
-    await this.runWithConcurrency(baseEntries, 6, async ({ key, url }) => {
-      const img = await this.loadImageWithRetry(url, 3);
-      if (img) this.images.set(key, img);
-      tickProgress();
+    const trackPromise = loadImageWithRetry(TRACK_ASSET_URL, 3).then((img) => {
+      if (img) this.trackImg = img;
+      bump();
     });
 
-    if (manifest) {
-      const missingSizes: VehicleSize[] = [];
-      await Promise.all(
-        ALL_SIZES.map(async (sz) => {
-          const sheetUrl = manifest.sheets[sz];
-          const sheetImg = sheetUrl ? await this.loadImageWithRetry(sheetUrl, 3) : null;
-          if (sheetImg) {
-            this.atlasSheets.set(sz, sheetImg);
-          } else {
-            missingSizes.push(sz);
-          }
-          tickProgress();
-        })
-      );
-      for (const sz of missingSizes) {
-        await this.loadSingleCarFallback(sz);
-      }
-    } else {
-      for (const sz of ALL_SIZES) {
-        await this.loadSingleCarFallback(sz);
-      }
-    }
+    const fruitPromises = fruitEntries.map(([color, url]) =>
+      loadImageWithRetry(url, 3).then((img) => {
+        if (img) this.fruitImgs.set(color, img);
+        bump();
+      })
+    );
 
+    const atlasPromise = (async () => {
+      const atlas = await fetchJsonWithRetry<CarsAtlasJson>(CARS_ATLAS_URL, 2);
+      bump();
+      const missingSizes: VehicleSize[] = [];
+
+      if (atlas && atlas.sheets && atlas.frames) {
+        await Promise.all(
+          ALL_SIZES.map(async (sz) => {
+            const sheetUrl = atlas.sheets[sz];
+            const sheetImg = sheetUrl ? await loadImageWithRetry(sheetUrl, 3) : null;
+            if (sheetImg) {
+              let count = 0;
+              for (const [key, fr] of Object.entries(atlas.frames)) {
+                if (fr.sheet !== sz) continue;
+                if (
+                  fr.x >= 0 &&
+                  fr.y >= 0 &&
+                  fr.w > 0 &&
+                  fr.h > 0 &&
+                  fr.x + fr.w <= sheetImg.naturalWidth &&
+                  fr.y + fr.h <= sheetImg.naturalHeight
+                ) {
+                  this.carFrames.set(key, {
+                    image: sheetImg,
+                    sx: fr.x,
+                    sy: fr.y,
+                    sw: fr.w,
+                    sh: fr.h,
+                  });
+                  count++;
+                }
+              }
+              if (count < ALL_DIRS.length * ALL_VEHICLE_COLORS.length) {
+                missingSizes.push(sz);
+              }
+            } else {
+              missingSizes.push(sz);
+            }
+            bump();
+          })
+        );
+      } else {
+        missingSizes.push(...ALL_SIZES);
+        for (let i = 0; i < ALL_SIZES.length; i++) bump();
+      }
+
+      // 分批低并发补齐任何缺失的单帧散图（保障 240/240 全量就绪）
+      if (missingSizes.length > 0) {
+        const missingEntries: Array<{ key: string; url: string }> = [];
+        for (const s of missingSizes) {
+          for (const d of ALL_DIRS) {
+            for (const c of ALL_VEHICLE_COLORS) {
+              const key = `car:${s}:${d}:${c}`;
+              if (!this.carFrames.has(key)) {
+                missingEntries.push({ key, url: getCarAssetUrl(s, d, c) });
+              }
+            }
+          }
+        }
+        const concurrency = 8;
+        let cursor = 0;
+        const workers = Array.from({ length: Math.min(concurrency, missingEntries.length) }, async () => {
+          while (cursor < missingEntries.length) {
+            const item = missingEntries[cursor++];
+            const img = await loadImageWithRetry(item.url, 3);
+            if (img) {
+              this.carFrames.set(item.key, {
+                image: img,
+                sx: 0,
+                sy: 0,
+                sw: img.naturalWidth,
+                sh: img.naturalHeight,
+              });
+            }
+          }
+        });
+        await Promise.all(workers);
+      }
+    })();
+
+    await Promise.all([trackPromise, ...fruitPromises, atlasPromise]);
     onProgress?.(1);
     this.loaded = true;
   }
 
   getTrack(): HTMLImageElement | undefined {
-    return this.images.get('track');
+    return this.trackImg;
   }
 
   getFruit(color: FruitColor): HTMLImageElement | undefined {
-    return this.images.get(`fruit:${color}`);
+    return this.fruitImgs.get(color);
   }
 
-  getCar(size: VehicleSize, dir: Dir8, color: VehicleColor): SpriteRegion | undefined {
-    const key = `car:${size}:${dir}:${color}`;
-    const frame = this.atlasFrames.get(key);
-    if (frame) {
-      const sheetImg = this.atlasSheets.get(frame.sheet);
-      if (sheetImg) {
-        return {
-          img: sheetImg,
-          sx: frame.x,
-          sy: frame.y,
-          sw: frame.w,
-          sh: frame.h,
-        };
-      }
-    }
+  getCarFrame(size: VehicleSize, dir: Dir8, color: VehicleColor): SpriteFrame | undefined {
+    return this.carFrames.get(`car:${size}:${dir}:${color}`);
+  }
 
-    const single = this.images.get(key);
-    if (single) {
-      return {
-        img: single,
-        sx: 0,
-        sy: 0,
-        sw: single.width,
-        sh: single.height,
-      };
-    }
+  drawCar(
+    ctx: CanvasRenderingContext2D,
+    size: VehicleSize,
+    dir: Dir8,
+    color: VehicleColor,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number
+  ): boolean {
+    const fr = this.getCarFrame(size, dir, color);
+    if (!fr) return false;
+    ctx.drawImage(fr.image, fr.sx, fr.sy, fr.sw, fr.sh, dx, dy, dw, dh);
+    return true;
+  }
 
-    // 按需懒加载补救（带冷却节流，避免每帧重复发请求）
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const lastFail = this.failedCooldown.get(key) ?? 0;
-    if (!this.inflightUrls.has(key) && now - lastFail > 3000) {
-      this.inflightUrls.add(key);
-      void this.loadImageWithRetry(getCarAssetUrl(size, dir, color), 2)
-        .then((img) => {
-          if (img) {
-            this.images.set(key, img);
-          } else {
-            this.failedCooldown.set(key, typeof performance !== 'undefined' ? performance.now() : Date.now());
-          }
-        })
-        .finally(() => {
-          this.inflightUrls.delete(key);
-        });
-    }
-    return undefined;
+  /** 返回加载统计，便于运行时检查零缺失 */
+  getStats(): { carFrames: number; expectedCarFrames: number; fruits: number; hasTrack: boolean } {
+    return {
+      carFrames: this.carFrames.size,
+      expectedCarFrames: ALL_SIZES.length * ALL_DIRS.length * ALL_VEHICLE_COLORS.length,
+      fruits: this.fruitImgs.size,
+      hasTrack: Boolean(this.trackImg),
+    };
   }
 }

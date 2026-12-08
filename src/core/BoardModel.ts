@@ -1,5 +1,4 @@
 import type { AnimLockGuard } from './AnimLockGuard';
-import type { IBoardModel, IRefillStrategy, RefillBuildResult, SerializedBoardData } from './IBoardModel';
 import type {
   AnimToken,
   BoardMode,
@@ -12,12 +11,92 @@ import type {
   VehicleColor,
 } from './types';
 
-export type { IRefillStrategy, RefillBuildResult } from './IBoardModel';
+export interface SerializedCircularBoard {
+  mode: 'circular';
+  rings: (FruitColor | null)[][];
+}
+
+export interface SerializedRectBoard {
+  mode: 'rect';
+  lanes: (FruitColor | null)[][];
+  spawnerPools: FruitColor[][];
+}
+
+export type SerializedBoardData = SerializedCircularBoard | SerializedRectBoard;
+
+export interface RefillBuildResult {
+  token: AnimToken;
+  moves: TileMoveStep[];
+  spawnedEvents: Array<{
+    tileId: TileId;
+    laneIndex: number;
+    color: FruitColor;
+    spawnerPos: Vec2;
+    toPos: Vec2;
+  }>;
+}
+
+/**
+ * 统一棋盘抽象接口（圆形同心环 & 矩形折线双模式共享同一套下区调度与道具系统）：
+ * - ring === 0 恒表示“直接与道路外轮廓相邻、唯一允许收集的前排接触层”；
+ * - slot 在圆形中表示角槽索引，在矩形中表示水平通道索引 laneIndex；
+ * - remainingCount() 恒包含场上可见果蔬 + 所有入口候选池未弹出储备。
+ */
+export interface IBoardModel {
+  readonly mode: BoardMode;
+  readonly totalInitialTiles: number;
+  getTileAt(depthOrRing: number, slotOrLane: number): TileModel | null;
+  getTileById(id: TileId): TileModel | null;
+  allActiveTiles(): TileModel[];
+  /** 当前场上可见活跃果蔬数 */
+  onBoardCount(): number;
+  /** 入口候选池剩余未弹出储备数（圆形模式恒为 0） */
+  reserveCount(): number;
+  /** 总剩余果蔬数（= 场上 + 储备） */
+  remainingCount(): number;
+  /** 分色统计总剩余果蔬（= 场上 + 储备） */
+  countRemainingByColor(): Record<FruitColor, number>;
+  /** 获取当前直接临路且处于 Idle 状态的可收集颜色集合 */
+  innerRingIdleColors(): FruitColor[];
+  /** 统计直接临路且 Idle 的匹配果蔬颗数 */
+  countInnerRingColor(color: VehicleColor): number;
+  /** 判断直接临路层是否存在匹配果蔬 */
+  hasInnerRingColor(color: VehicleColor, includeMoving?: boolean): boolean;
+  /** 严格前排接触消除：仅允许 ring === 0 && state === 'Idle' */
+  removeTile(id: TileId): TileModel | null;
+  /** 万能车异色收集后在外圈/候选池深处静默执行 1:1 色差配平 */
+  rebalanceForRainbowCollection(
+    collectedColor: FruitColor,
+    pureVehicleDemandByColor: Partial<Record<FruitColor, number>>
+  ): boolean;
+  /** 排序道具：严格保持总果蔬与各色颗数不变，优先将急需色聚拢到临路第 0 层 */
+  sortFruitsForPriority(priorityColors: FruitColor[]): number;
+  /** 动画组完结/取消/超时解锁 */
+  unlockTiles(tileIds: TileId[], token: AnimToken): void;
+  /** 序列化 & 反序列化 */
+  serialize(): SerializedBoardData;
+  restore(data: SerializedBoardData): void;
+  /** 返回用于飘字与特效锚定的棋盘中心点 */
+  getEffectCenter(): Vec2;
+}
+
+export interface IBoardRefillStrategy {
+  buildAndApplyPlan(
+    board: IBoardModel,
+    lockGuard: AnimLockGuard,
+    levelGen: number,
+    timeoutSec: number
+  ): RefillBuildResult | null;
+}
+
+/** 保持旧接口名称兼容 */
+export type IRefillStrategy = IBoardRefillStrategy;
 
 /**
  * 多层同心环 / Ω 马蹄形开口环棋盘唯一数据源：
+ * - 每层实际果蔬槽位数量相同，越往外尺寸与间距同步递增；
  * - 严格内圈铁律：只允许消除第 0 圈（最内圈）且状态为 Idle 的果蔬；
- * - 支持排序聚类与万能车外圈 1:1 色差静态配平。
+ * - 配合 RingRadialColumnRefillStrategy 实现严格同角径向直线下落，绝不侧滑。
  */
 export class BoardModel implements IBoardModel {
   readonly mode: BoardMode = 'circular';
@@ -39,10 +118,6 @@ export class BoardModel implements IBoardModel {
       this.config.arcSpanDeg > 0 &&
       this.config.arcSpanDeg < 359
     );
-  }
-
-  getBoardCenter(): Vec2 {
-    return { x: this.config.centerX, y: this.config.centerY };
   }
 
   reset(initialRings: (FruitColor | null)[][]): void {
@@ -87,6 +162,10 @@ export class BoardModel implements IBoardModel {
     return this.initialCount;
   }
 
+  getEffectCenter(): Vec2 {
+    return { x: this.config.centerX, y: this.config.centerY };
+  }
+
   computeSlotAngleRad(slot: number): number {
     const N = Math.max(1, this.config.tilesPerRing);
     if (this.isOpenArc) {
@@ -129,7 +208,7 @@ export class BoardModel implements IBoardModel {
     return out;
   }
 
-  remainingCount(): number {
+  onBoardCount(): number {
     let n = 0;
     for (const t of this.tiles.values()) {
       if (t.state !== 'Removed') n++;
@@ -137,12 +216,12 @@ export class BoardModel implements IBoardModel {
     return n;
   }
 
-  visibleRemainingCount(): number {
-    return this.remainingCount();
+  reserveCount(): number {
+    return 0;
   }
 
-  reserveRemainingCount(): number {
-    return 0;
+  remainingCount(): number {
+    return this.onBoardCount();
   }
 
   countRemainingByColor(): Record<FruitColor, number> {
@@ -189,10 +268,7 @@ export class BoardModel implements IBoardModel {
     return false;
   }
 
-  /**
-   * 严格最内圈消除守卫：
-   * 绝不允许隔空消除第 1~K-1 圈外圈果蔬，必须是 ring === 0 && Idle 才可消！
-   */
+  /** 严格最内圈消除守卫：绝不允许消除第 1~K-1 圈外圈果蔬 */
   removeTile(id: TileId): TileModel | null {
     const t = this.tiles.get(id);
     if (!t || t.state !== 'Idle' || t.ring !== 0) return null;
@@ -211,9 +287,7 @@ export class BoardModel implements IBoardModel {
     const boardCounts = this.countRemainingByColor();
     const remainCollected = boardCounts[collectedColor] ?? 0;
     const demandCollected = pureVehicleDemandByColor[collectedColor] ?? 0;
-    if (remainCollected >= demandCollected) {
-      return false;
-    }
+    if (remainCollected >= demandCollected) return false;
 
     const excessColors = new Set<FruitColor>();
     for (const [cStr, cnt] of Object.entries(boardCounts)) {
@@ -323,45 +397,46 @@ export class BoardModel implements IBoardModel {
     );
   }
 
-  serializeBoard(): SerializedBoardData {
+  serialize(): SerializedCircularBoard {
     return {
       mode: 'circular',
       rings: this.serializeRings(),
     };
   }
 
-  restoreBoard(data: SerializedBoardData): void {
-    if (data.mode !== 'circular') {
-      throw new Error(`Circular BoardModel cannot restore mode=${data.mode}`);
-    }
+  restore(data: SerializedBoardData): void {
+    if (data.mode !== 'circular') return;
     this.reset(data.rings);
   }
 }
 
 /**
- * 圆形默认补位策略：严格同角径向直线下落（绝不向左/向右跨列侧滑）：
- * - 每一条径向射线 `slot` 独立向圆心直线递补，绝不向 `slot ± d` 借果；
- * - 若紧邻外圈同一射线位置仍有未落定的 `Moving` 果蔬，立即停止防止越层穿过；
- * - 若整条射线外圈耗尽，第 0 圈该角位保持留空，等待周围清空即可，永不侧滑。
- * - 为不同目的层附加轻度递进延迟（`delaySec`），呈现内层先落、外层依次跟进的直落手感。
+ * 圆形模式严格“同角径向直线下落”补位策略：
+ * - 每个角槽 slot = i 为一条独立的径向直线通道：(0, i) <- (1, i) <- (2, i) <- ... <- (K-1, i)；
+ * - 空位 (k, i) 只能由同一角槽 i 的紧邻外圈 (k+1, i) 沿径向直线向内下落；
+ *   若 (k+1, i) 已空，则继续由同角更外圈 (k+2, i) 直线递补，绝不允许跨角位 (1, i) -> (0, i-1) 侧滑！
+ * - 若同角紧邻外圈果蔬处于 Moving 锁定中，立即停止，禁止越层抓取更外圈果蔬；
+ * - 为外圈果蔬附加微小级联延迟 (delaySec)，呈现“第1外圈先直落 → 第2外圈依次跟落”的流畅节奏。
  */
-export class RadialStraightRefillStrategy implements IRefillStrategy<BoardModel> {
+export class RingRadialColumnRefillStrategy implements IBoardRefillStrategy {
   buildAndApplyPlan(
-    board: BoardModel,
+    boardBase: IBoardModel,
     lockGuard: AnimLockGuard,
     levelGen: number,
     timeoutSec: number
   ): RefillBuildResult | null {
+    if (!(boardBase instanceof BoardModel)) return null;
+    const board = boardBase;
     const K = board.ringCount;
     const N = board.config.tilesPerRing;
     if (K <= 1) return null;
 
-    const work: (TileId | null)[][] = [];
-    const movableIds = new Set<TileId>();
     const originSnapshot = new Map<
       TileId,
       { ring: number; slot: number; pos: Vec2; size: number; color: FruitColor }
     >();
+    const work: (TileId | null)[][] = [];
+    const movableIds = new Set<TileId>();
 
     for (let k = 0; k < K; k++) {
       const row: (TileId | null)[] = [];
@@ -387,6 +462,7 @@ export class RadialStraightRefillStrategy implements IRefillStrategy<BoardModel>
     }
 
     let anyMoved = false;
+    // 严格按独立径向列 slot = 0..N-1 向内直线塌缩，杜绝任何跨角位横向/斜向侧滑
     for (let slot = 0; slot < N; slot++) {
       for (let k = 0; k < K - 1; k++) {
         if (work[k][slot] !== null) continue;
@@ -394,7 +470,7 @@ export class RadialStraightRefillStrategy implements IRefillStrategy<BoardModel>
           const tid = work[donorRing][slot];
           if (tid === null) continue;
           if (!movableIds.has(tid)) {
-            // 同一径向射线尚有 Moving 中的果蔬未落定，严格禁止越层穿过
+            // 同列外圈有果蔬正在下落未落定，严格禁止越层抓取更外圈
             break;
           }
           work[donorRing][slot] = null;
@@ -408,13 +484,15 @@ export class RadialStraightRefillStrategy implements IRefillStrategy<BoardModel>
     if (!anyMoved) return null;
 
     const pendingMoves: Omit<TileMoveStep, 'taskId'>[] = [];
-    for (let k = 0; k < K; k++) {
-      for (let slot = 0; slot < N; slot++) {
+    for (let slot = 0; slot < N; slot++) {
+      let cascadeRank = 0;
+      for (let k = 0; k < K; k++) {
         const tid = work[k][slot];
         if (tid === null) continue;
         const orig = originSnapshot.get(tid);
         if (!orig) continue;
-        if (orig.ring !== k || orig.slot !== slot) {
+        if (orig.ring !== k) {
+          // 恒满足 orig.slot === slot（纯径向直线下落）
           pendingMoves.push({
             tileId: tid,
             color: orig.color,
@@ -426,8 +504,10 @@ export class RadialStraightRefillStrategy implements IRefillStrategy<BoardModel>
             toPos: board.computeSlotPos(k, slot),
             fromSize: orig.size,
             toSize: board.getRingTileSize(k),
-            delaySec: Math.min(0.18, k * 0.045),
+            isSpawn: false,
+            delaySec: Math.min(0.18, cascadeRank * 0.036),
           });
+          cascadeRank++;
         }
       }
     }
@@ -438,155 +518,19 @@ export class RadialStraightRefillStrategy implements IRefillStrategy<BoardModel>
       ...m,
       taskId: lockGuard.allocateTaskId(),
     }));
-    const token = lockGuard.openGroup(
-      levelGen,
-      moves.map((m) => m.tileId),
-      moves.map((m) => m.taskId),
-      timeoutSec
-    );
+    const tileIds = moves.map((m) => m.tileId);
+    const taskIds = moves.map((m) => m.taskId);
+
+    const token = lockGuard.openGroup(levelGen, tileIds, taskIds, timeoutSec);
     if (token === 0) return null;
 
     for (const m of moves) {
       board.moveTileLogical(m.tileId, m.toRing, m.toSlot, token);
     }
 
-    return { token, moves, spawns: [] };
+    return { token, moves, spawnedEvents: [] };
   }
 }
 
-/**
- * 可选扩展策略（相邻角位最近补位）：保留以示算法策略可插拔，默认不再启用以免造成跨列侧滑。
- */
-export class RingNearFirstRefillStrategy implements IRefillStrategy<BoardModel> {
-  buildAndApplyPlan(
-    board: BoardModel,
-    lockGuard: AnimLockGuard,
-    levelGen: number,
-    timeoutSec: number
-  ): RefillBuildResult | null {
-    const K = board.ringCount;
-    const N = board.config.tilesPerRing;
-    if (K <= 1) return null;
-
-    const pendingMoves: Omit<TileMoveStep, 'taskId'>[] = [];
-    const originSnapshot = new Map<
-      TileId,
-      { ring: number; slot: number; pos: Vec2; size: number; color: FruitColor }
-    >();
-
-    const work: (TileId | null)[][] = [];
-    const movableIds = new Set<TileId>();
-    for (let k = 0; k < K; k++) {
-      const row: (TileId | null)[] = [];
-      for (let i = 0; i < N; i++) {
-        const t = board.getTileAt(k, i);
-        if (t && t.state !== 'Removed') {
-          row.push(t.id);
-          if (t.state === 'Idle') {
-            movableIds.add(t.id);
-            originSnapshot.set(t.id, {
-              ring: t.ring,
-              slot: t.slot,
-              pos: { ...t.logicalPos },
-              size: t.targetSize,
-              color: t.color,
-            });
-          }
-        } else {
-          row.push(null);
-        }
-      }
-      work.push(row);
-    }
-
-    const openArc = board.isOpenArc;
-    const findBestDonorInRing = (donorRing: number, targetSlot: number): number => {
-      if (openArc) {
-        for (let d = 0; d < N; d++) {
-          const candidates = d === 0 ? [targetSlot] : [targetSlot + d, targetSlot - d];
-          for (const s of candidates) {
-            if (s < 0 || s >= N) continue;
-            const tid = work[donorRing][s];
-            if (tid !== null && movableIds.has(tid)) return s;
-          }
-        }
-        return -1;
-      }
-
-      for (let d = 0; d <= Math.floor(N / 2); d++) {
-        const candidates = d === 0 ? [targetSlot] : [(targetSlot + d) % N, (targetSlot - d + N) % N];
-        for (const s of candidates) {
-          const tid = work[donorRing][s];
-          if (tid !== null && movableIds.has(tid)) return s;
-        }
-      }
-      return -1;
-    };
-
-    let anyMoved = false;
-    for (let k = 0; k < K - 1; k++) {
-      for (let slot = 0; slot < N; slot++) {
-        if (work[k][slot] !== null) continue;
-        for (let donorRing = k + 1; donorRing < K; donorRing++) {
-          const donorSlot = findBestDonorInRing(donorRing, slot);
-          if (donorSlot >= 0) {
-            const tid = work[donorRing][donorSlot]!;
-            work[donorRing][donorSlot] = null;
-            work[k][slot] = tid;
-            anyMoved = true;
-            break;
-          }
-          const ringHasAnyRemaining = work[donorRing].some((id) => id !== null);
-          if (ringHasAnyRemaining) {
-            break;
-          }
-        }
-      }
-    }
-
-    if (!anyMoved) return null;
-
-    for (let k = 0; k < K; k++) {
-      for (let i = 0; i < N; i++) {
-        const tid = work[k][i];
-        if (tid === null) continue;
-        const orig = originSnapshot.get(tid);
-        if (!orig) continue;
-        if (orig.ring !== k || orig.slot !== i) {
-          pendingMoves.push({
-            tileId: tid,
-            color: orig.color,
-            fromRing: orig.ring,
-            fromSlot: orig.slot,
-            toRing: k,
-            toSlot: i,
-            fromPos: orig.pos,
-            toPos: board.computeSlotPos(k, i),
-            fromSize: orig.size,
-            toSize: board.getRingTileSize(k),
-          });
-        }
-      }
-    }
-
-    if (pendingMoves.length === 0) return null;
-
-    const moves: TileMoveStep[] = pendingMoves.map((m) => ({
-      ...m,
-      taskId: lockGuard.allocateTaskId(),
-    }));
-    const token = lockGuard.openGroup(
-      levelGen,
-      moves.map((m) => m.tileId),
-      moves.map((m) => m.taskId),
-      timeoutSec
-    );
-    if (token === 0) return null;
-
-    for (const m of moves) {
-      board.moveTileLogical(m.tileId, m.toRing, m.toSlot, token);
-    }
-
-    return { token, moves, spawns: [] };
-  }
-}
+/** 向后兼容别名（已升级为严格同角径向直线下落，绝不侧滑） */
+export const RingNearFirstRefillStrategy = RingRadialColumnRefillStrategy;

@@ -1,4 +1,4 @@
-import { getLevelById } from '../config/levels';
+import { getLevelById, getLevelByModeAndIndex } from '../config/levels';
 import { GameController } from '../core/GameController';
 import { BrowserHostAdapter } from '../core/HostAdapter';
 import type { BoardMode, CapacityPolicy, ItemType } from '../core/types';
@@ -30,7 +30,7 @@ export class GameApp {
     this.renderer = new CanvasRenderer(this.assets, this.animRegistry);
   }
 
-  async mount(initialLevelId = 1): Promise<void> {
+  async mount(initialLevelId = 1, initialMode?: BoardMode): Promise<void> {
     if (this.mounted) return;
     this.mounted = true;
 
@@ -41,7 +41,9 @@ export class GameApp {
     this.bindInput();
     this.bindVisibilityPause();
 
-    const cfg = getLevelById(initialLevelId);
+    const cfg = initialMode
+      ? getLevelByModeAndIndex(initialMode, initialLevelId)
+      : getLevelById(initialLevelId);
     this.core.loadLevel(cfg);
 
     this.lastTime = performance.now();
@@ -78,8 +80,9 @@ export class GameApp {
     this.core.dispose();
   }
 
-  switchMode(mode: BoardMode): void {
-    this.switchLevel(mode === 'rect' ? 101 : 1);
+  switchMode(mode: BoardMode, modeLevelIndex = 1): void {
+    const cfg = getLevelByModeAndIndex(mode, modeLevelIndex);
+    this.switchLevel(cfg.levelId);
   }
 
   switchLevel(levelId: number, policy?: CapacityPolicy): void {
@@ -90,15 +93,16 @@ export class GameApp {
     this.winAutoTimer = 0;
     this.core.loadLevel(cfg, policy ?? this.core.getCapacityPolicy());
 
-    if (levelId === 2) {
-      this.renderer.showLevelIntro('🔥 圆形第 2 关 · 难度飙升！', '8 圈 9 色 272 颗果蔬 · 9×10 高密车阵', 2.4);
-    } else if (levelId === 101) {
-      this.renderer.showLevelIntro('🧩 矩形第 1 关 · 折线收集', '仅直接贴路前排可收 · 边缘箭头按序补位', 2.0);
-    } else if (levelId === 102) {
-      this.renderer.showLevelIntro('🔥 矩形第 2 关 · 难度飙升！', '9×15 双弯折线 · 9 色 216 颗果蔬', 2.4);
-    } else if (levelId > 2) {
-      const displayNo = levelId >= 100 ? levelId - 100 : levelId;
-      this.renderer.showLevelIntro(`⚡ 第 ${displayNo} 关`, '新一轮 1:1 高密挑战开始', 2.0);
+    const mIdx = cfg.modeLevelIndex ?? 1;
+    const isRect = cfg.mode === 'rect';
+    if (mIdx === 2) {
+      this.renderer.showLevelIntro(
+        isRect ? '🔥 矩形第 2 关 · 难度飙升！' : '🔥 圆形第 2 关 · 难度飙升！',
+        isRect ? '9 色 272 果 · Z 字折线 + 入口源源弹出' : '8 圈 9 色 272 颗果蔬 · 9×10 高密车阵',
+        2.3
+      );
+    } else if (mIdx > 2) {
+      this.renderer.showLevelIntro(`⚡ 第 ${mIdx} 关`, '新一轮 1:1 高密挑战开始', 2.0);
     }
   }
 
@@ -153,7 +157,7 @@ export class GameApp {
     this.ctx.fillStyle = '#bef264';
     this.ctx.font = '700 28px Microsoft YaHei, sans-serif';
     this.ctx.textAlign = 'center';
-    this.ctx.fillText('正在加载果蔬与 3D 车模图集资源...', W / 2, H / 2 - 24);
+    this.ctx.fillText('正在加载 9 色果蔬与 3D 车模图集...', W / 2, H / 2 - 24);
     this.ctx.fillStyle = 'rgba(255,255,255,0.16)';
     this.ctx.fillRect(160, H / 2 + 12, 430, 18);
     this.ctx.fillStyle = '#84cc16';
@@ -170,12 +174,11 @@ export class GameApp {
     this.core.bus.subscribe('vehicleBlocked', (ev) => {
       this.sound.playBlocked();
       this.renderer.triggerBlockedShake(ev.vehicleId, ev.dir);
-      this.renderer.showBanner('前方被其他车辆挡住，请先挪开阻挡车！', 1.1);
     }, isAlive);
 
     this.core.bus.subscribe('tileCollected', (ev) => {
       this.sound.playCollect(ev.combo);
-      const center = this.core.getBoard().getBoardCenter();
+      const center = this.core.getBoard().getEffectCenter();
       this.renderer.spawnFlyFruit(
         ev.color,
         ev.fromPos,
@@ -184,6 +187,10 @@ export class GameApp {
         ev.combo,
         center
       );
+    }, isAlive);
+
+    this.core.bus.subscribe('tileSpawned', (ev) => {
+      this.renderer.triggerSpawnerFlash(ev.laneIndex, ev.spawnerPos, ev.color);
     }, isAlive);
 
     this.core.bus.subscribe('vehicleExitedFull', (ev) => {
@@ -212,14 +219,11 @@ export class GameApp {
 
     this.core.bus.subscribe('boardSorted', () => {
       this.sound.playItem();
-      const center = this.core.getBoard().getBoardCenter();
-      this.renderer.spawnBurst(center.x, center.y - 40, '#38bdf8', 16);
+      const center = this.core.getBoard().getEffectCenter();
+      this.renderer.spawnBurst(center.x, center.y - 20, '#38bdf8', 16);
     }, isAlive);
 
     this.core.bus.subscribe('refillPlanned', ({ plan }) => {
-      for (const s of plan.spawns) {
-        this.renderer.flashSpawner(s.laneIndex, 0.55);
-      }
       this.animRegistry.registerRefillGroup(
         plan.levelGen,
         plan.token,
@@ -227,8 +231,7 @@ export class GameApp {
         0.24,
         (gen, tok, taskId) => {
           this.core.onAnimTaskFinished(gen, tok, taskId);
-        },
-        plan.spawns
+        }
       );
     }, isAlive);
 
@@ -240,7 +243,7 @@ export class GameApp {
 
     this.core.bus.subscribe('itemUsed', (ev) => {
       this.sound.playItem();
-      this.renderer.showBanner(ev.detail, 1.6);
+      this.renderer.showBanner(ev.detail, 1.5);
     }, isAlive);
 
     this.core.bus.subscribe('gameStatusChanged', (ev) => {
@@ -290,14 +293,12 @@ export class GameApp {
       const r = regions[i];
       if (lx < r.x || lx > r.x + r.w || ly < r.y || ly > r.y + r.h) continue;
       switch (r.kind) {
-        case 'hud_mode': {
-          const targetMode = r.action === 'rect' ? 'rect' : 'circular';
-          if (this.core.getConfig().boardMode !== targetMode) {
+        case 'hud_mode':
+          if (r.modeTarget && r.modeTarget !== this.core.getMode()) {
             this.sound.playItem();
-            this.switchMode(targetMode);
+            this.switchMode(r.modeTarget, 1);
           }
           return true;
-        }
         case 'hud_speed':
           this.core.setSpeedScale(this.core.getSpeedScale() > 1 ? 1 : 2);
           this.sound.playItem();
@@ -327,12 +328,9 @@ export class GameApp {
             const res = this.core.clickParkedVehicle(r.vehicleId);
             if (res.ok) {
               this.sound.playDispatch();
-            } else if (res.reason === 'no_matching_inner_fruit') {
-              this.sound.playBlocked();
-              this.renderer.showBanner('临路前排暂无同色果蔬，请等待补位或点「排序」', 1.3);
             } else {
               this.sound.playBlocked();
-              this.renderer.showBanner('当前轨道已满，请稍后再派车', 1.1);
+              this.renderer.triggerBlockedShake(r.vehicleId, 'R');
             }
           }
           return true;
@@ -341,10 +339,10 @@ export class GameApp {
             const res = this.core.clickDispatchVehicle(r.vehicleId);
             if (!res.ok && res.reason === 'parking_slots_full') {
               this.sound.playBlocked();
-              this.renderer.showBanner('候车槽已满！可看广告解锁右侧车位或使用道具', 1.4);
+              this.renderer.showBanner('候车槽已满！可看广告扩容或使用道具', 1.3);
             } else if (!res.ok && res.reason === 'track_capacity_full') {
               this.sound.playBlocked();
-              this.renderer.showBanner('轨道在途车辆已满，请稍候', 1.1);
+              this.renderer.showBanner('当前轨道已满，请稍候', 1.0);
             }
           }
           return true;

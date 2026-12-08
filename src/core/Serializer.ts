@@ -1,5 +1,6 @@
-import type { SerializedBoardData } from './IBoardModel';
+import type { SerializedBoardData } from './BoardModel';
 import type {
+  BoardMode,
   CapacityPolicy,
   GameStatus,
   ItemSlotState,
@@ -11,6 +12,7 @@ export interface SerializedGameState {
   version: 4;
   savedAt: number;
   levelId: number;
+  mode: BoardMode;
   policy: CapacityPolicy;
   speedScale: number;
   elapsedSec: number;
@@ -38,7 +40,13 @@ export class GameStateSerializer {
   static parse(json: string): SerializedGameState | null {
     try {
       const obj = JSON.parse(json) as Partial<SerializedGameState>;
-      if (!obj || obj.version !== 4 || typeof obj.levelId !== 'number' || !obj.boardData) {
+      if (
+        !obj ||
+        obj.version !== 4 ||
+        typeof obj.levelId !== 'number' ||
+        !obj.boardData ||
+        (obj.mode !== 'circular' && obj.mode !== 'rect')
+      ) {
         return null;
       }
       return obj as SerializedGameState;
