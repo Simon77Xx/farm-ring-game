@@ -946,3 +946,19 @@ export function getLevelByModeAndIndex(mode: BoardMode, modeLevelIndex: number):
   const idx = Math.max(1, Math.floor(modeLevelIndex));
   return getLevelById(mode === 'rect' ? 100 + idx : idx);
 }
+
+/**
+ * 根据日期确定性种子创建“每日同图挑战”关卡，保证与 Go 后端下发种子 100% 对应，
+ * 且严格满足 1:1 果蔬=车容量与零死锁。
+ */
+export function createDailyChallengeLevel(mode: BoardMode, seed: number, dateStr: string): LevelConfig {
+  const base =
+    mode === 'rect'
+      ? createRectHighDensityLevel(901, seed)
+      : createHighDensityLevel(900, seed);
+  return {
+    ...base,
+    name: `每日挑战 ${dateStr.slice(5)}`,
+    subtitle: mode === 'rect' ? '全服同图 · 三弯高塔竞速' : '全服同图 · 九色环轨竞速',
+  };
+}

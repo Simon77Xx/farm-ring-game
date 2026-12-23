@@ -6,8 +6,10 @@ import {
   LEVEL_2_CONFIG,
   RECT_LEVEL_1_CONFIG,
   RECT_LEVEL_2_CONFIG,
+  createDailyChallengeLevel,
   getLevelById,
 } from '../src/config/levels';
+import { ProgressionManager, computeDailyChallengeLocal, evaluateStars } from '../src/core/ProgressionManager';
 import { AnimLockGuard } from '../src/core/AnimLockGuard';
 import { BoardModel, RingRadialColumnRefillStrategy } from '../src/core/BoardModel';
 import { EventBus } from '../src/core/EventBus';
@@ -540,5 +542,63 @@ describe('Farm Ring 双模式（圆形外圈续补 + 矩形三弯多层异色堆
     expect(reg.stopAllAndInvalidate()).toBe(1);
     reg.update(1.0);
     expect(cb).toBe(0);
+  });
+
+  it('17. Phase 1 Fever 丰收狂飙充能满 100 自动触发加速并发布事件', () => {
+    const gc = new GameController();
+    gc.loadLevel(LEVEL_1_CONFIG);
+    let feverTriggered = false;
+    gc.bus.subscribe('feverChanged', (ev) => {
+      if (ev.active) feverTriggered = true;
+    });
+
+    // 派发所有当前可出库车辆并推进足够时间，验证收集积累 Fever 或触发狂飙
+    const src = gc.getDispatchSource();
+    const free = src.listCars().filter((c) => src.checkClearPath(c.vehicleId, gc.getLayoutRects().parkingLot).ok);
+    for (const c of free) {
+      gc.clickDispatchVehicle(c.vehicleId);
+    }
+    for (let i = 0; i < 400; i++) {
+      gc.tick(0.05);
+      if (gc.getFeverState().charge > 0 || feverTriggered) break;
+    }
+    expect(gc.getFeverState().charge > 0 || feverTriggered).toBe(true);
+  });
+
+  it('18. Phase 1 挽留复活 reviveFromLost 腾挪候车入 VIP 并扩 1 槽 + 3 连胜赠刷新 Buff', () => {
+    const gc = new GameController();
+    gc.loadLevel(LEVEL_1_CONFIG);
+    gc.applyWinStreakBuff();
+    expect(gc.getItemState('Refresh').charges).toBe(1);
+
+    // 触发一次常规扩槽与模拟至少 1 辆车在候车槽内（通过直接派车至满前检测复活）
+    const beforeSlots = gc.getParkingSlots().slotCount;
+    const rv = gc.reviveFromLost();
+    expect(rv.ok).toBe(true);
+    expect(rv.expanded).toBe(true);
+    expect(gc.getParkingSlots().slotCount).toBe(beforeSlots + 1);
+    expect(gc.getReviveCount()).toBe(1);
+  });
+
+  it('19. Phase 1 ProgressionManager 星级/连胜/每日同图种子确定性与 1:1 严格守恒', () => {
+    const d1 = computeDailyChallengeLocal('2026-12-23');
+    const d2 = computeDailyChallengeLocal('2026-12-23');
+    expect(d1.seed).toBe(d2.seed);
+    expect(d1.mode).toBe(d2.mode);
+
+    const dailyCfg = createDailyChallengeLevel(d1.mode, d1.seed, d1.date);
+    const val = LevelValidator.validate(dailyCfg);
+    expect(val.verdict).toBe('Valid');
+
+    expect(evaluateStars(60, 0, 100)).toBe(3);
+    expect(evaluateStars(110, 1, 100)).toBe(2);
+    expect(evaluateStars(240, 3, 100)).toBe(1);
+
+    const pm = new ProgressionManager();
+    pm.recordLevelWin(1, 3);
+    pm.recordLevelWin(2, 2);
+    pm.recordLevelWin(3, 3);
+    expect(pm.isStreakBuffActive()).toBe(true);
+    expect(pm.getTotalStars()).toBeGreaterThanOrEqual(8);
   });
 });

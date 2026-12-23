@@ -19,7 +19,14 @@ const modeParam = params.get('mode');
 const initMode: BoardMode | undefined =
   modeParam === 'rect' ? 'rect' : modeParam === 'circular' ? 'circular' : undefined;
 const initLv = Math.max(1, Number(params.get('level') ?? '1') || 1);
+const debugMode = params.get('debug') === '1';
+const forcePlay = params.get('play') === '1' || params.has('mode') || params.has('level');
 
-app.mount(initLv, initMode).catch((err) => {
-  console.error('Game mount failed:', err);
-});
+app
+  .mount(initLv, initMode, {
+    initialScreen: forcePlay ? 'playing' : 'lobby',
+    debugMode,
+  })
+  .catch((err) => {
+    console.error('Game mount failed:', err);
+  });

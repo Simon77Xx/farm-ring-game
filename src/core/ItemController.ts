@@ -125,6 +125,13 @@ export class ItemController {
     return { ok: true, detail: `已通过${srcText}免费解锁「${s.displayName}」×1` };
   }
 
+  grantStreakBonusCharge(type: ItemType): void {
+    const s = this.states[type];
+    if (s.usedInLevel + s.charges < s.maxPerLevel) {
+      s.charges += 1;
+    }
+  }
+
   buyChargeWithDiamonds(
     type: ItemType,
     currentDiamonds: number

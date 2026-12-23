@@ -285,6 +285,12 @@ export interface GameRuntimeSnapshot {
   selectionMode: SelectionMode;
   itemStates: Record<ItemType, ItemSlotState>;
   comboCount: number;
+  elapsedSec?: number;
+  usedItems?: number;
+  feverCharge?: number;
+  feverActive?: boolean;
+  feverRemainSec?: number;
+  reviveCount?: number;
 }
 
 export interface EventMap {
@@ -318,6 +324,7 @@ export interface EventMap {
   itemUsed: { type: ItemType; detail: string };
   slotExpanded: { newSlotCount: number; maxSlots: number };
   diamondsChanged: { diamonds: number; delta: number; reason: string };
+  feverChanged: { active: boolean; charge: number; remainSec: number };
   gameStatusChanged: { status: GameStatus; reason: string };
   stateRestored: { levelId: number; mode: BoardMode; levelGen: number };
 }

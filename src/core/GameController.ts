@@ -94,6 +94,10 @@ export class GameController {
   private usedItems = 0;
   private comboCount = 0;
   private comboDecayTimer = 0;
+  private feverCharge = 0;
+  private feverActiveTimer = 0;
+  private feverDecayDelay = 0;
+  private reviveCount = 0;
   private diamonds = 30;
   private selectionMode: SelectionMode = 'none';
   private layoutRects: LayoutRects = DEFAULT_LAYOUT_RECTS;
@@ -130,6 +134,10 @@ export class GameController {
     this.usedItems = 0;
     this.comboCount = 0;
     this.comboDecayTimer = 0;
+    this.feverCharge = 0;
+    this.feverActiveTimer = 0;
+    this.feverDecayDelay = 0;
+    this.reviveCount = 0;
     this.selectionMode = 'none';
     this.rngSeed = 202600 + cfg.levelId * 97;
 
@@ -229,6 +237,90 @@ export class GameController {
   getDiamonds(): number { return this.diamonds; }
   getSelectionMode(): SelectionMode { return this.selectionMode; }
   getItemState(type: ItemType): ItemSlotState { return this.itemCtrl.getState(type); }
+  getElapsedSec(): number { return this.elapsedSec; }
+  getUsedItems(): number { return this.usedItems; }
+  getFeverState(): { charge: number; active: boolean; remainSec: number } {
+    return {
+      charge: this.feverCharge,
+      active: this.feverActiveTimer > 0,
+      remainSec: this.feverActiveTimer,
+    };
+  }
+  getReviveCount(): number { return this.reviveCount; }
+
+  setDiamondsDirect(amount: number): void {
+    this.diamonds = Math.max(0, Math.floor(amount));
+  }
+
+  /**
+   * 3 连胜开局加持 Buff：免费赠予 1 次「刷新」道具使用权（不占首免额度）
+   */
+  applyWinStreakBuff(): void {
+    this.itemCtrl.grantStreakBonusCharge('Refresh');
+  }
+
+  /**
+   * 失败挽留复活：将候车槽内最多 2 辆车腾挪至独立 VIP 专位，并尽可能临时扩 1 槽，立即恢复对局。
+   */
+  reviveFromLost(): { ok: boolean; movedToVip: number; expanded: boolean } {
+    let movedToVip = 0;
+    const slots = this.parkingSlots.getSlotsReadonly();
+    for (let i = 0; i < slots.length && movedToVip < 2; i++) {
+      const vid = slots[i];
+      if (vid === null) continue;
+      if (this.vipSlots.length >= this.maxVipSlots) break;
+      const v = this.vehicles.get(vid);
+      if (!v || v.state !== 'Parked') continue;
+      this.parkingSlots.release(vid);
+      v.isVip = true;
+      if (!this.vipSlots.includes(vid)) {
+        this.vipSlots.push(vid);
+      }
+      v.worldPos = this.getVipSlotWorldPos(this.vipSlots.indexOf(vid));
+      movedToVip++;
+    }
+    const expanded = this.parkingSlots.expandSlot();
+    if (movedToVip === 0 && !expanded) {
+      return { ok: false, movedToVip: 0, expanded: false };
+    }
+    this.reviveCount += 1;
+    if (expanded) {
+      this.bus.publish('slotExpanded', {
+        newSlotCount: this.parkingSlots.slotCount,
+        maxSlots: this.parkingSlots.maxSlots,
+      });
+    }
+    if (this.status === 'Lost') {
+      this.status = 'Running';
+      this.bus.publish('gameStatusChanged', { status: 'Running', reason: 'revived' });
+    }
+    return { ok: true, movedToVip, expanded };
+  }
+
+  /**
+   * 获取首关 FTUE 推荐点击的无阻挡车辆（优先颜色与临路前排匹配的车辆）。
+   */
+  getRecommendedDispatchVehicle(): { vehicleId: VehicleId; rect: { x: number; y: number; w: number; h: number } } | null {
+    const inner = new Set<FruitColor>(this.board.innerRingIdleColors());
+    const cars = this.dispatchSource.listCars();
+    const clearCars = cars.filter(
+      (c) => !c.reservedExiting && this.dispatchSource.checkClearPath(c.vehicleId, this.layoutRects.parkingLot).ok
+    );
+    if (clearCars.length === 0) return null;
+    clearCars.sort((a, b) => (inner.has(b.color) ? 1 : 0) - (inner.has(a.color) ? 1 : 0));
+    const pick = clearCars[0];
+    const center = this.dispatchSource.getCarWorldCenter(pick, this.layoutRects.parkingLot);
+    const cellW = this.layoutRects.parkingLot.w / this.config.parkingGrid.cols;
+    const cellH = this.layoutRects.parkingLot.h / this.config.parkingGrid.rows;
+    const fp = this.config.vehicleSpecs[pick.size].footprint;
+    const horiz = pick.dir === 'L' || pick.dir === 'R';
+    const w = (horiz ? fp : 1) * cellW;
+    const h = (horiz ? 1 : fp) * cellH;
+    return {
+      vehicleId: pick.vehicleId,
+      rect: { x: center.x - w / 2, y: center.y - h / 2, w, h },
+    };
+  }
 
   setCapacityPolicy(policy: CapacityPolicy): void {
     this.config.capacity.policy = policy;
@@ -762,8 +854,22 @@ export class GameController {
       if (this.comboDecayTimer <= 0) this.comboCount = 0;
     }
 
-    this.stepTransitions(dt);
-    this.stepOnTrackVehicles(dt);
+    if (this.feverActiveTimer > 0) {
+      this.feverActiveTimer = Math.max(0, this.feverActiveTimer - dt);
+      this.bus.publish('feverChanged', {
+        active: this.feverActiveTimer > 0,
+        charge: this.feverCharge,
+        remainSec: this.feverActiveTimer,
+      });
+    } else if (this.feverDecayDelay > 0) {
+      this.feverDecayDelay -= dt;
+    } else if (this.feverCharge > 0) {
+      this.feverCharge = Math.max(0, this.feverCharge - 4.0 * dt);
+    }
+
+    const feverBoost = this.feverActiveTimer > 0 ? 1.55 : 1.0;
+    this.stepTransitions(dt * (this.feverActiveTimer > 0 ? 1.2 : 1.0));
+    this.stepOnTrackVehicles(dt * feverBoost);
 
     const collectedAny = this.stepIntervalCollect();
     if (collectedAny) {
@@ -961,6 +1067,25 @@ export class GameController {
         v.loadedFruits.push(removed.color);
         this.comboCount += 1;
         this.comboDecayTimer = 2.2;
+        if (this.feverActiveTimer <= 0) {
+          this.feverDecayDelay = 2.6;
+          this.feverCharge = Math.min(100, this.feverCharge + 10);
+          if (this.feverCharge >= 100) {
+            this.feverCharge = 0;
+            this.feverActiveTimer = 7.0;
+            this.bus.publish('feverChanged', {
+              active: true,
+              charge: 0,
+              remainSec: this.feverActiveTimer,
+            });
+          } else {
+            this.bus.publish('feverChanged', {
+              active: false,
+              charge: this.feverCharge,
+              remainSec: 0,
+            });
+          }
+        }
         collectedAny = true;
 
         if (v.color === 'rainbow') {
@@ -1146,6 +1271,12 @@ export class GameController {
       selectionMode: this.selectionMode,
       itemStates: this.itemCtrl.getAllStates(),
       comboCount: this.comboCount,
+      elapsedSec: this.elapsedSec,
+      usedItems: this.usedItems,
+      feverCharge: this.feverCharge,
+      feverActive: this.feverActiveTimer > 0,
+      feverRemainSec: this.feverActiveTimer,
+      reviveCount: this.reviveCount,
     };
   }
 
