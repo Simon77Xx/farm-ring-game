@@ -11,7 +11,7 @@ import {
 import type { Vec2 } from '../../core/types';
 import type { AnimRegistry } from '../AnimRegistry';
 import type { AssetLoader } from '../AssetLoader';
-import { roundRect } from './drawUtils';
+import { drawKeyIcon, drawSnowIcon, roundRect } from './drawUtils';
 import type { FxRenderer } from './FxRenderer';
 
 export class BoardRenderer {
@@ -176,6 +176,7 @@ export class BoardRenderer {
         ctx.arc(pos.x, pos.y, sz * 0.44, 0, Math.PI * 2);
         ctx.fill();
       }
+      this.drawTileOverlays(ctx, pos.x, pos.y, sz, tile.iceLayers, tile.keyId);
       ctx.restore();
     }
   }
@@ -415,6 +416,10 @@ export class BoardRenderer {
           ctx.arc(pos.x, pos.y, sz * 0.44, 0, Math.PI * 2);
           ctx.fill();
         }
+        ctx.filter = 'none';
+        if (isTop) {
+          this.drawTileOverlays(ctx, pos.x, pos.y, sz, tile.iceLayers, tile.keyId);
+        }
         ctx.restore();
       }
     }
@@ -479,5 +484,58 @@ export class BoardRenderer {
     ctx.font = '700 26px GameNum, sans-serif';
     ctx.fillText(`${snap.onTrackCount}/${snap.maxOnTrack}`, x + w / 2, y + 58);
     ctx.restore();
+  }
+
+  /** 绘制果蔬表面的「冰冻层」与「钥匙果」徽章 */
+  private drawTileOverlays(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    sz: number,
+    iceLayers?: number,
+    keyId?: number
+  ): void {
+    if (iceLayers && iceLayers > 0) {
+      ctx.save();
+      roundRect(ctx, x - sz * 0.52, y - sz * 0.52, sz * 1.04, sz * 1.04, Math.max(6, sz * 0.24));
+      ctx.fillStyle = 'rgba(186, 230, 253, 0.52)';
+      ctx.fill();
+      ctx.lineWidth = Math.max(2, sz * 0.065);
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.95)';
+      ctx.stroke();
+
+      // 冰晶斜高光与雪花小标
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = Math.max(1.5, sz * 0.05);
+      ctx.beginPath();
+      ctx.moveTo(x - sz * 0.34, y - sz * 0.06);
+      ctx.lineTo(x - sz * 0.06, y - sz * 0.34);
+      ctx.moveTo(x + sz * 0.02, y + sz * 0.32);
+      ctx.lineTo(x + sz * 0.32, y + sz * 0.02);
+      ctx.stroke();
+
+      drawSnowIcon(ctx, x, y, Math.max(5.5, sz * 0.22), '#0284c7');
+      ctx.restore();
+    }
+
+    if (keyId !== undefined) {
+      ctx.save();
+      const bx = x + sz * 0.34;
+      const by = y - sz * 0.34;
+      const br = Math.max(10, sz * 0.29);
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fillStyle = '#facc15';
+      ctx.shadowColor = '#f59e0b';
+      ctx.shadowBlur = 10;
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#78350f';
+      ctx.stroke();
+
+      drawKeyIcon(ctx, bx, by, br * 0.85, '#78350f');
+      ctx.restore();
+    }
   }
 }

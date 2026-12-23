@@ -1,7 +1,7 @@
 import type { GameTheme } from '../../config/themeConfig';
 import type { DailyChallengeInfo, ProgressionManager } from '../../core/ProgressionManager';
 import type { AssetLoader } from '../AssetLoader';
-import { drawCarFit, drawModalBtn, roundRect } from './drawUtils';
+import { drawCarFit, drawKeyIcon, drawModalBtn, drawSnowIcon, roundRect } from './drawUtils';
 import { LOGICAL_H, LOGICAL_W, type HitRegion } from './types';
 
 export interface LobbyRenderContext {
@@ -236,6 +236,38 @@ export class LobbyRenderer {
       } else {
         ctx.fillStyle = meta.difficulty === 'boss' ? '#fca5a5' : '#e2e8f0';
         ctx.fillText(meta.tag, pt.x, pt.y + r + 6);
+      }
+
+      // 节点右上角迷你机关角标（纯矢量金钥匙 / 蓝雪花 / 紫金 ?）
+      const m = meta.mechanics;
+      const icons: Array<'key' | 'ice' | 'mys'> = [];
+      if (m?.keyLockCount) icons.push('key');
+      if (m?.iceCount) icons.push('ice');
+      if (m?.mysteryCount) icons.push('mys');
+      if (icons.length > 0) {
+        const pillW = 12 + icons.length * 18;
+        const bx = pt.x + r - pillW / 2 - 2;
+        const by = pt.y - r + 4;
+        roundRect(ctx, bx, by - 11, pillW, 22, 11);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = '#fde047';
+        ctx.stroke();
+        icons.forEach((ic, ii) => {
+          const ix = bx + 15 + ii * 18;
+          if (ic === 'key') {
+            drawKeyIcon(ctx, ix, by, 7, '#facc15');
+          } else if (ic === 'ice') {
+            drawSnowIcon(ctx, ix, by, 6, '#38bdf8');
+          } else {
+            ctx.fillStyle = '#e879f9';
+            ctx.font = '700 14px GameNum, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('?', ix, by + 0.5);
+          }
+        });
       }
 
       ctx.restore();

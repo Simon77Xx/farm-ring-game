@@ -117,6 +117,14 @@ export class CanvasRenderer {
     this.fxRenderer.spawnFloatText(text, x, y, color, size);
   }
 
+  spawnKeyFly(from: Vec2, to: Vec2): void {
+    this.fxRenderer.spawnKeyFly(from, to);
+  }
+
+  spawnIceBreak(x: number, y: number): void {
+    this.fxRenderer.spawnIceBreak(x, y);
+  }
+
   triggerBlockedShake(vehicleId: VehicleId, dir: GridDir): void {
     this.fxRenderer.triggerBlockedShake(vehicleId, dir);
   }

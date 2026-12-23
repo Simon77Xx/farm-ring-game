@@ -95,3 +95,87 @@ export function formatSec(sec: number): string {
   const r = s % 60;
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
+
+/** 跨平台纯矢量金色钥匙图标（零 emoji 字体依赖） */
+export function drawKeyIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  color = '#78350f'
+): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(-Math.PI / 4);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = Math.max(1.8, radius * 0.24);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  // 钥匙圆头
+  ctx.beginPath();
+  ctx.arc(-radius * 0.34, 0, radius * 0.28, 0, Math.PI * 2);
+  ctx.stroke();
+  // 钥匙杆与两齿
+  ctx.beginPath();
+  ctx.moveTo(-radius * 0.06, 0);
+  ctx.lineTo(radius * 0.56, 0);
+  ctx.moveTo(radius * 0.3, 0);
+  ctx.lineTo(radius * 0.3, radius * 0.28);
+  ctx.moveTo(radius * 0.54, 0);
+  ctx.lineTo(radius * 0.54, radius * 0.24);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** 跨平台纯矢量金属挂锁图标（零 emoji 字体依赖） */
+export function drawLockIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  size: number,
+  color = '#78350f'
+): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = Math.max(1.8, size * 0.14);
+  // 顶部锁梁
+  ctx.beginPath();
+  ctx.arc(0, -size * 0.14, size * 0.24, Math.PI, 0, false);
+  ctx.stroke();
+  // 锁身圆角矩形
+  roundRect(ctx, -size * 0.36, -size * 0.12, size * 0.72, size * 0.56, Math.max(2, size * 0.12));
+  ctx.fill();
+  // 中央亮钥匙孔
+  ctx.fillStyle = '#fef08a';
+  ctx.beginPath();
+  ctx.arc(0, size * 0.1, size * 0.09, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(-size * 0.04, size * 0.1, size * 0.08, size * 0.2);
+  ctx.restore();
+}
+
+/** 跨平台纯矢量冰晶雪花图标 */
+export function drawSnowIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  color = '#0369a1'
+): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(1.4, radius * 0.22);
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.moveTo(-radius, 0);
+    ctx.lineTo(radius, 0);
+    ctx.stroke();
+    ctx.rotate(Math.PI / 3);
+  }
+  ctx.restore();
+}

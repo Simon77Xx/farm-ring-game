@@ -1,5 +1,6 @@
+import campaignJson from '../config/campaign.json';
 import type { ThemeId } from '../config/themeConfig';
-import type { BoardMode } from './types';
+import type { BoardMode, LevelMechanicsConfig } from './types';
 
 export interface CampaignLevelMeta {
   order: number;
@@ -8,6 +9,7 @@ export interface CampaignLevelMeta {
   title: string;
   difficulty: 'easy' | 'normal' | 'hard' | 'boss';
   tag: string;
+  mechanics?: LevelMechanicsConfig;
 }
 
 export interface DailyChallengeInfo {
@@ -47,20 +49,7 @@ export interface PlayerProgressionState {
   dailyBest: Record<string, DailyBestRecord>;
 }
 
-export const DEFAULT_CAMPAIGN_CATALOG: CampaignLevelMeta[] = [
-  { order: 1, levelId: 1, mode: 'circular', title: '第 1 关', difficulty: 'easy', tag: '新手果园' },
-  { order: 2, levelId: 101, mode: 'rect', title: '第 2 关', difficulty: 'easy', tag: '三弯初探' },
-  { order: 3, levelId: 2, mode: 'circular', title: '第 3 关', difficulty: 'normal', tag: '九色环轨' },
-  { order: 4, levelId: 102, mode: 'rect', title: '第 4 关', difficulty: 'hard', tag: '四层高塔' },
-  { order: 5, levelId: 3, mode: 'circular', title: '第 5 关', difficulty: 'easy', tag: '丰收快车' },
-  { order: 6, levelId: 103, mode: 'rect', title: '第 6 关', difficulty: 'normal', tag: '蛇形驿站' },
-  { order: 7, levelId: 4, mode: 'circular', title: '第 7 关', difficulty: 'normal', tag: '旋风谷场' },
-  { order: 8, levelId: 104, mode: 'rect', title: '第 8 关', difficulty: 'boss', tag: '金秋首领' },
-  { order: 9, levelId: 5, mode: 'circular', title: '第 9 关', difficulty: 'easy', tag: '狂欢奖励' },
-  { order: 10, levelId: 105, mode: 'rect', title: '第 10 关', difficulty: 'normal', tag: '星夜货运' },
-  { order: 11, levelId: 6, mode: 'circular', title: '第 11 关', difficulty: 'hard', tag: '极限满仓' },
-  { order: 12, levelId: 106, mode: 'rect', title: '第 12 关', difficulty: 'boss', tag: '庄园之巅' },
-];
+export const DEFAULT_CAMPAIGN_CATALOG: CampaignLevelMeta[] = campaignJson as CampaignLevelMeta[];
 
 /**
  * 与 Go 后端 `game.ComputeDailyChallenge` 字节级一致的 FNV-1a 32-bit 哈希，

@@ -198,4 +198,21 @@ export class AudioEngine {
       this.playTone(f, f * 0.96, 0.18, 'sine', 0.12, i * 0.12);
     });
   }
+
+  playUnlockChain(): void {
+    [660, 880, 1174.66, 1567.98].forEach((f, i) => {
+      this.playTone(f, f * 1.05, 0.14, 'triangle', 0.13, i * 0.045);
+    });
+  }
+
+  playIceCrack(): void {
+    this.playTone(1380, 640, 0.09, 'triangle', 0.11, 0);
+    this.playTone(1760, 920, 0.08, 'sine', 0.08, 0.03);
+  }
+
+  playMysteryReveal(): void {
+    [587.33, 783.99, 1046.5].forEach((f, i) => {
+      this.playTone(f, f * 1.08, 0.14, 'sine', 0.12, i * 0.04);
+    });
+  }
 }

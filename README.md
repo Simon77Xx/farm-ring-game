@@ -15,6 +15,11 @@
   - **圆形同心环模式**：严格同角径向直线下落（绝不跨列侧滑），最外圈后台持续续补至 `果蔬总数 === 车辆装载量`。
   - **矩形三拐弯蛇形模式**：三处 90° 拐弯 3 竖道公路 + 2.5D 同格多层异色果蔬高塔（层间柔光接触阴影与明度梯度），消除顶层触发垂直重力下落，整摞清空后水平推进并由木墙三角箭头泛金光补位。
   - **满格无死锁停车场**：逆向剥洋葱算法生成近 100% 满格车阵，配备 240 帧 3D 雪碧图集与大号 `4 / 8 / 12` 数字角标。
+- **双盘联动差异化机关（Phase 2）**
+  - **🔑 钥匙果 ↔ 锁链车**：停车场关键大/中车被十字铁链与矢量挂锁锁住，必须先收走上方带金钥匙徽章的果蔬，触发跨盘面金钥匙飞光崩断铁链解锁（生成时自动校验防死锁）。
+  - **❄ 冰冻果蔬**：前排冰冻果蔬无法直接收集，需在相邻格位/邻行完成 1 次收集即可破冰融化、爆开冰屑晶粒。
+  - **? 盲盒车**：被前方阻挡的车辆覆盖紫金盲盒罩（仅保留尺寸、方向与载量），前方畅通后自动闪光揭晓真实颜色。
+  - **JSON 数据驱动 12 关管线 + Bot 通关率校准**：`src/config/campaign.json` 与 Go 后端同源编排锯齿难度与机关节奏；运行 `npm run calibrate` 可用无道具贪心 Bot 自动化核验 12 关死锁率、胜率与平均耗时。
 - **创新爽点与视听手感（Juice）**
   - **「丰收狂飙（Fever）」能量条**：连续精准收果充能，满槽触发 7 秒加速狂飙（`1.55×` 车速、轨道金色流光、火焰尾气与连击强化）。
   - **首关 3 步零文字手指软引导（FTUE）**：聚光灯高亮推荐车辆与弹跳小手引导秒懂上手。
@@ -30,13 +35,17 @@
 
 ## 实机画面
 
-| 主大厅（阳光果园） | 暮色夜市主题 | 每日排行榜（Go 联机） |
+| 主大厅（含机关角标） | 圆形极限满仓（三机关同屏） | 庄园之巅（终极 Boss） |
 | :---: | :---: | :---: |
-| ![主大厅](./screenshots/lobby_orchard.png) | ![暮色夜市](./screenshots/lobby_nightmarket.png) | ![每日排行榜](./screenshots/leaderboard.png) |
+| ![主大厅](./screenshots/lobby_orchard.png) | ![三机关同屏](./screenshots/circ_all3.png) | ![终极Boss](./screenshots/rect_boss_lv12.png) |
 
-| 首关 FTUE 软引导 | Fever 丰收狂飙 | 秋日庄园 · 4 层高塔 |
+| 暮色夜市主题 | 每日排行榜（Go 联机） | 首关 FTUE 软引导 |
 | :---: | :---: | :---: |
-| ![FTUE引导](./screenshots/ftue_step1.png) | ![Fever狂飙](./screenshots/fever_active.png) | ![秋日高塔](./screenshots/rect_autumn.png) |
+| ![暮色夜市](./screenshots/lobby_nightmarket.png) | ![每日排行榜](./screenshots/leaderboard.png) | ![FTUE引导](./screenshots/ftue_step1.png) |
+
+| Fever 丰收狂飙 | 秋日庄园 · 4 层高塔 | 钥匙解链与破冰特效 |
+| :---: | :---: | :---: |
+| ![Fever狂飙](./screenshots/fever_active.png) | ![秋日高塔](./screenshots/rect_autumn.png) | ![机关特效](./screenshots/mechanics_fx.png) |
 
 ---
 
@@ -47,7 +56,8 @@
 ```bash
 npm install
 npm run dev      # 本地开发服务器 (http://localhost:5173)
-npm test         # 运行 19 项 Vitest 核心单元测试
+npm test         # 运行 24 项 Vitest 核心单测与 12 关 Bot 校准
+npm run calibrate # 单独运行 12 关无道具贪心 Bot 通关率校准报表
 npm run build    # TypeScript 类型检查 + Vite 生产打包到 dist/
 ```
 

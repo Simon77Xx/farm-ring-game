@@ -192,12 +192,12 @@ export class RectBoardModel implements IBoardModel {
     return counts;
   }
 
-  /** 仅统计直接接触道路前排 (depth === 0) 格位最顶层且 Idle 的果蔬颜色 */
+  /** 仅统计直接接触道路前排 (depth === 0) 格位最顶层、Idle 且未冰冻的果蔬颜色 */
   innerRingIdleColors(): FruitColor[] {
     const set = new Set<FruitColor>();
     for (let li = 0; li < this.stacks.length; li++) {
       const t = this.getTileAt(0, li);
-      if (t && t.state === 'Idle') set.add(t.color);
+      if (t && t.state === 'Idle' && !(t.iceLayers && t.iceLayers > 0)) set.add(t.color);
     }
     return Array.from(set);
   }
@@ -206,7 +206,7 @@ export class RectBoardModel implements IBoardModel {
     let cnt = 0;
     for (let li = 0; li < this.stacks.length; li++) {
       const t = this.getTileAt(0, li);
-      if (t && t.state === 'Idle' && (color === 'rainbow' || t.color === color)) cnt++;
+      if (t && t.state === 'Idle' && !(t.iceLayers && t.iceLayers > 0) && (color === 'rainbow' || t.color === color)) cnt++;
     }
     return cnt;
   }
@@ -214,7 +214,7 @@ export class RectBoardModel implements IBoardModel {
   hasInnerRingColor(color: VehicleColor, includeMoving = false): boolean {
     for (let li = 0; li < this.stacks.length; li++) {
       const t = this.getTileAt(0, li);
-      if (!t || t.state === 'Removed') continue;
+      if (!t || t.state === 'Removed' || (t.iceLayers && t.iceLayers > 0)) continue;
       if (!includeMoving && t.state !== 'Idle') continue;
       if (color === 'rainbow' || t.color === color) return true;
     }
@@ -223,13 +223,14 @@ export class RectBoardModel implements IBoardModel {
 
   /**
    * 严格直接接触 + 栈顶消除守卫：
-   * - 必须 depth === 0 且为该格位最顶层 (stack[stack.length - 1]) 且 state === 'Idle'；
+   * - 必须 depth === 0 且为该格位最顶层 (stack[stack.length - 1]) 且 state === 'Idle' 且未冰冻；
    * - 被压在下方 (z < top) 或后排 (depth >= 1) 均不可被直接收集！
    * - 移除后若该格仍有下层果蔬，标记进入待垂直重力下落集合。
    */
   removeTile(id: TileId): TileModel | null {
     const t = this.tiles.get(id);
     if (!t || t.state !== 'Idle' || t.ring !== 0) return null;
+    if (t.iceLayers && t.iceLayers > 0) return null;
     const st = this.stacks[t.slot]?.[0];
     if (!st || st.length === 0 || st[st.length - 1] !== id) return null;
 
@@ -328,7 +329,7 @@ export class RectBoardModel implements IBoardModel {
         const st = this.stacks[li][d];
         if (!st || st.length === 0) continue;
         const topTile = this.tiles.get(st[st.length - 1]);
-        if (topTile && topTile.state !== 'Removed') {
+        if (topTile && topTile.state !== 'Removed' && !topTile.keyId && !(topTile.iceLayers && topTile.iceLayers > 0)) {
           topTile.state = 'Idle';
           topTile.lockToken = 0;
           slotsOrdered.push({ lane: li, depth: d, z: st.length - 1, tile: topTile });
@@ -341,7 +342,7 @@ export class RectBoardModel implements IBoardModel {
         if (!st || st.length <= 1) continue;
         for (let z = st.length - 2; z >= 0; z--) {
           const tile = this.tiles.get(st[z]);
-          if (tile && tile.state !== 'Removed') {
+          if (tile && tile.state !== 'Removed' && !tile.keyId && !(tile.iceLayers && tile.iceLayers > 0)) {
             tile.state = 'Idle';
             tile.lockToken = 0;
             slotsOrdered.push({ lane: li, depth: d, z, tile });
@@ -382,6 +383,89 @@ export class RectBoardModel implements IBoardModel {
       tile.lockToken = 0;
     }
     return movedCount;
+  }
+
+  applyMechanics(
+    cfg: { iceCount?: number; keyCount?: number },
+    allowedKeyColors: FruitColor[],
+    rng: () => number
+  ): Array<{ keyId: number; tileId: TileId; color: FruitColor }> {
+    const allowedSet = new Set(allowedKeyColors);
+    const assignedKeys: Array<{ keyId: number; tileId: TileId; color: FruitColor }> = [];
+    const frontLanes: number[] = [];
+    for (let li = 0; li < this.stacks.length; li++) {
+      const t = this.getTileAt(0, li);
+      if (t && t.state === 'Idle') frontLanes.push(li);
+    }
+
+    // 1) 分散放置冰冻果蔬（确保每行至少保留未冰冻格位，防止死锁）
+    const iceWant = Math.min(cfg.iceCount ?? 0, Math.floor(frontLanes.length / 2));
+    if (iceWant > 0) {
+      const shuffled = frontLanes.slice();
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      const frozenRows = new Map<number, number>();
+      let frozen = 0;
+      for (const li of shuffled) {
+        if (frozen >= iceWant) break;
+        const row = this.config.lanes[li].row;
+        if ((frozenRows.get(row) ?? 0) >= 2) continue;
+        const t = this.getTileAt(0, li);
+        if (!t || t.keyId) continue;
+        t.iceLayers = 1;
+        frozenRows.set(row, (frozenRows.get(row) ?? 0) + 1);
+        frozen++;
+      }
+    }
+
+    // 2) 放置钥匙果（优先放在未冰冻且 colors 在 allowedKeyColors 内的前排栈顶）
+    const keyWant = cfg.keyCount ?? 0;
+    if (keyWant > 0) {
+      const preferred: TileModel[] = [];
+      const fallback: TileModel[] = [];
+      for (const li of frontLanes) {
+        const t = this.getTileAt(0, li);
+        if (!t || t.keyId || (t.iceLayers && t.iceLayers > 0)) continue;
+        if (allowedSet.has(t.color)) preferred.push(t);
+        else fallback.push(t);
+      }
+      const pool = [...preferred, ...fallback];
+      for (let k = 1; k <= keyWant && pool.length > 0; k++) {
+        const tile = pool.shift()!;
+        tile.keyId = k;
+        assignedKeys.push({ keyId: k, tileId: tile.id, color: tile.color });
+      }
+    }
+    return assignedKeys;
+  }
+
+  thawAdjacentTiles(
+    depth: number,
+    laneIndex: number
+  ): Array<{ tileId: TileId; pos: Vec2; color: FruitColor }> {
+    if (depth !== 0) return [];
+    const curLane = this.config.lanes[laneIndex];
+    if (!curLane) return [];
+    const thawed: Array<{ tileId: TileId; pos: Vec2; color: FruitColor }> = [];
+    for (let li = 0; li < this.config.lanes.length; li++) {
+      if (li === laneIndex) continue;
+      const other = this.config.lanes[li];
+      const sameCorridorNearRow =
+        other.roadCorridorIndex === curLane.roadCorridorIndex && Math.abs(other.row - curLane.row) <= 1;
+      const sameRowAdjacent = other.row === curLane.row && Math.abs(li - laneIndex) <= 1;
+      if (!sameCorridorNearRow && !sameRowAdjacent) continue;
+
+      const t = this.getTileAt(0, li);
+      if (!t || t.state === 'Removed' || !t.iceLayers || t.iceLayers <= 0) continue;
+      t.iceLayers -= 1;
+      if (t.iceLayers <= 0) {
+        delete t.iceLayers;
+        thawed.push({ tileId: t.id, pos: { ...t.logicalPos }, color: t.color });
+      }
+    }
+    return thawed;
   }
 
   /** 将某格整摞果蔬水平直线平移到同通道的另一深度 */

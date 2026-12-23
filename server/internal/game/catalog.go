@@ -6,14 +6,22 @@ import (
 	"time"
 )
 
+// LevelMechanics 描述主线关卡启用的差异化机关数量。
+type LevelMechanics struct {
+	MysteryCount int `json:"mysteryCount,omitempty"`
+	IceCount     int `json:"iceCount,omitempty"`
+	KeyLockCount int `json:"keyLockCount,omitempty"`
+}
+
 // LevelMeta 描述主线关卡路线图上的单个节点元数据。
 type LevelMeta struct {
-	Order      int    `json:"order"`
-	LevelID    int    `json:"levelId"`
-	Mode       string `json:"mode"` // circular | rect
-	Title      string `json:"title"`
-	Difficulty string `json:"difficulty"` // easy | normal | hard | boss
-	Tag        string `json:"tag"`
+	Order      int            `json:"order"`
+	LevelID    int            `json:"levelId"`
+	Mode       string         `json:"mode"` // circular | rect
+	Title      string         `json:"title"`
+	Difficulty string         `json:"difficulty"` // easy | normal | hard | boss
+	Tag        string         `json:"tag"`
+	Mechanics  LevelMechanics `json:"mechanics,omitempty"`
 }
 
 // DailyInfo 描述某一天全服共享的每日挑战种子与参数。
@@ -26,21 +34,21 @@ type DailyInfo struct {
 	RewardDiamond int    `json:"rewardDiamond"`
 }
 
-// MainCampaignCatalog 返回 12 关主线锯齿难度编排（穿插圆形与矩形高塔模式）。
+// MainCampaignCatalog 返回 12 关主线锯齿难度与机关解锁编排（与前端 campaign.json 严格一致）。
 func MainCampaignCatalog() []LevelMeta {
 	return []LevelMeta{
 		{Order: 1, LevelID: 1, Mode: "circular", Title: "第 1 关", Difficulty: "easy", Tag: "新手果园"},
 		{Order: 2, LevelID: 101, Mode: "rect", Title: "第 2 关", Difficulty: "easy", Tag: "三弯初探"},
-		{Order: 3, LevelID: 2, Mode: "circular", Title: "第 3 关", Difficulty: "normal", Tag: "九色环轨"},
-		{Order: 4, LevelID: 102, Mode: "rect", Title: "第 4 关", Difficulty: "hard", Tag: "四层高塔"},
-		{Order: 5, LevelID: 3, Mode: "circular", Title: "第 5 关", Difficulty: "easy", Tag: "丰收快车"},
-		{Order: 6, LevelID: 103, Mode: "rect", Title: "第 6 关", Difficulty: "normal", Tag: "蛇形驿站"},
-		{Order: 7, LevelID: 4, Mode: "circular", Title: "第 7 关", Difficulty: "normal", Tag: "旋风谷场"},
-		{Order: 8, LevelID: 104, Mode: "rect", Title: "第 8 关", Difficulty: "boss", Tag: "金秋首领"},
-		{Order: 9, LevelID: 5, Mode: "circular", Title: "第 9 关", Difficulty: "easy", Tag: "狂欢奖励"},
-		{Order: 10, LevelID: 105, Mode: "rect", Title: "第 10 关", Difficulty: "normal", Tag: "星夜货运"},
-		{Order: 11, LevelID: 6, Mode: "circular", Title: "第 11 关", Difficulty: "hard", Tag: "极限满仓"},
-		{Order: 12, LevelID: 106, Mode: "rect", Title: "第 12 关", Difficulty: "boss", Tag: "庄园之巅"},
+		{Order: 3, LevelID: 2, Mode: "circular", Title: "第 3 关", Difficulty: "normal", Tag: "神秘盲盒", Mechanics: LevelMechanics{MysteryCount: 5}},
+		{Order: 4, LevelID: 102, Mode: "rect", Title: "第 4 关", Difficulty: "hard", Tag: "盲盒高塔", Mechanics: LevelMechanics{MysteryCount: 6}},
+		{Order: 5, LevelID: 3, Mode: "circular", Title: "第 5 关", Difficulty: "easy", Tag: "初冬冰果", Mechanics: LevelMechanics{IceCount: 4}},
+		{Order: 6, LevelID: 103, Mode: "rect", Title: "第 6 关", Difficulty: "normal", Tag: "霜冻驿站", Mechanics: LevelMechanics{IceCount: 5}},
+		{Order: 7, LevelID: 4, Mode: "circular", Title: "第 7 关", Difficulty: "normal", Tag: "密钥启程", Mechanics: LevelMechanics{KeyLockCount: 2}},
+		{Order: 8, LevelID: 104, Mode: "rect", Title: "第 8 关", Difficulty: "boss", Tag: "金秋首领", Mechanics: LevelMechanics{KeyLockCount: 2, MysteryCount: 6}},
+		{Order: 9, LevelID: 5, Mode: "circular", Title: "第 9 关", Difficulty: "easy", Tag: "冰盒狂欢", Mechanics: LevelMechanics{IceCount: 4, MysteryCount: 5}},
+		{Order: 10, LevelID: 105, Mode: "rect", Title: "第 10 关", Difficulty: "normal", Tag: "星夜密钥", Mechanics: LevelMechanics{KeyLockCount: 2, IceCount: 5}},
+		{Order: 11, LevelID: 6, Mode: "circular", Title: "第 11 关", Difficulty: "hard", Tag: "极限满仓", Mechanics: LevelMechanics{KeyLockCount: 2, IceCount: 5, MysteryCount: 6}},
+		{Order: 12, LevelID: 106, Mode: "rect", Title: "第 12 关", Difficulty: "boss", Tag: "庄园之巅", Mechanics: LevelMechanics{KeyLockCount: 3, IceCount: 6, MysteryCount: 8}},
 	}
 }
 

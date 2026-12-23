@@ -3,7 +3,7 @@ import type { GameController } from '../../core/GameController';
 import { TRACK_IMG_RADIUS, TRACK_IMG_ROAD_WIDTH } from '../../core/TrackPath';
 import type { VehicleModel } from '../../core/types';
 import type { AssetLoader } from '../AssetLoader';
-import { drawCarFit, roundRect } from './drawUtils';
+import { drawCarFit, drawLockIcon, roundRect } from './drawUtils';
 import type { FxRenderer } from './FxRenderer';
 import { LOGICAL_W, type HitRegion } from './types';
 
@@ -397,6 +397,70 @@ export class ParkingRenderer {
 
       const { drawW, drawH } = drawCarFit(ctx, this.assets, v.size, v.dir8, v.color, cx, cy, maxW, maxH);
       ctx.shadowColor = 'transparent';
+
+      // Phase 2 盲盒车：紫金神秘涂装罩（隐藏真实颜色，保留尺寸/方向箭头与载量）
+      if (v.state === 'InDispatch' && v.mystery) {
+        roundRect(ctx, rx + 3, ry + 3, rw - 6, rh - 6, 12);
+        const mg = ctx.createLinearGradient(rx, ry, rx + rw, ry + rh);
+        mg.addColorStop(0, '#5b21b6');
+        mg.addColorStop(1, '#312e81');
+        ctx.fillStyle = mg;
+        ctx.fill();
+        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = '#fde047';
+        ctx.stroke();
+
+        const arrow = lotCar.dir === 'U' ? '↑' : lotCar.dir === 'D' ? '↓' : lotCar.dir === 'L' ? '←' : '→';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#fef08a';
+        ctx.font = '700 24px GameNum, Microsoft YaHei, sans-serif';
+        ctx.fillText(`?${arrow}`, cx - 4, cy - 2);
+      }
+
+      // Phase 2 锁链车：严格贴合车体实际尺寸的交叉金属铁链 + 纯矢量金色挂锁
+      if (v.state === 'InDispatch' && v.lockedByKeyId !== undefined) {
+        ctx.save();
+        const lx1 = cx - drawW * 0.44;
+        const rx1 = cx + drawW * 0.44;
+        const ty1 = cy - drawH * 0.42;
+        const by1 = cy + drawH * 0.42;
+
+        ctx.strokeStyle = '#1e293b';
+        ctx.lineWidth = 6.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(lx1, ty1);
+        ctx.lineTo(rx1, by1);
+        ctx.moveTo(rx1, ty1);
+        ctx.lineTo(lx1, by1);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 2.8;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(lx1, ty1);
+        ctx.lineTo(rx1, by1);
+        ctx.moveTo(rx1, ty1);
+        ctx.lineTo(lx1, by1);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const padR = Math.max(12.5, Math.min(16, Math.min(drawW, drawH) * 0.34));
+        ctx.beginPath();
+        ctx.arc(cx, cy, padR, 0, Math.PI * 2);
+        ctx.fillStyle = '#facc15';
+        ctx.shadowColor = '#f59e0b';
+        ctx.shadowBlur = 8;
+        ctx.fill();
+        ctx.shadowColor = 'transparent';
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = '#78350f';
+        ctx.stroke();
+        drawLockIcon(ctx, cx, cy, padR * 1.15, '#78350f');
+        ctx.restore();
+      }
 
       if (v.state === 'InDispatch') {
         const isTwoDigit = v.remaining >= 10;

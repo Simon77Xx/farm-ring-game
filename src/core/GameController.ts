@@ -205,6 +205,8 @@ export class GameController {
       }
     }
 
+    this.applyLevelMechanics(cfg.mechanics);
+
     this.host.onModuleMounted(this.config.levelId);
     this.bus.publish('levelLoaded', {
       levelId: this.config.levelId,
@@ -247,6 +249,97 @@ export class GameController {
     };
   }
   getReviveCount(): number { return this.reviveCount; }
+
+  /**
+   * 按关卡机关配置自动布设「盲盒车」「锁链车 ↔ 钥匙果」「隔格冰冻果蔬」，严格保证防死锁与 1:1 守恒。
+   */
+  private applyLevelMechanics(mech?: LevelConfig['mechanics']): void {
+    if (!mech) return;
+    const cars = this.dispatchSource.listCars();
+    const blockedCars = cars.filter(
+      (c) => !this.dispatchSource.checkClearPath(c.vehicleId, this.layoutRects.parkingLot).ok
+    );
+
+    // 1) 锁链车：优先挑选被阻挡的大/中车（确保可玩性与明确视觉目标）
+    const lockedKeyWant = Math.min(mech.keyLockCount ?? 0, Math.max(0, blockedCars.length - 1));
+    const lockedVehicleIds = new Set<VehicleId>();
+    const lockedCandidates = blockedCars
+      .slice()
+      .sort((a, b) => (b.size === 'L' ? 3 : b.size === 'M' ? 2 : 1) - (a.size === 'L' ? 3 : a.size === 'M' ? 2 : 1));
+    const chosenLockCars: typeof cars = [];
+    for (let i = 0; i < lockedCandidates.length && chosenLockCars.length < lockedKeyWant; i++) {
+      chosenLockCars.push(lockedCandidates[i]);
+      lockedVehicleIds.add(lockedCandidates[i].vehicleId);
+    }
+
+    // 计算所有未被锁定的车辆颜色（确保钥匙果放在未锁车可收集的颜色上，防死锁）
+    const allowedKeyColors: FruitColor[] = [];
+    for (const c of cars) {
+      if (!lockedVehicleIds.has(c.vehicleId) && !allowedKeyColors.includes(c.color)) {
+        allowedKeyColors.push(c.color);
+      }
+    }
+
+    // 2) 在棋盘上放置冰冻果蔬与钥匙果
+    const assignedKeys = this.board.applyMechanics(
+      { iceCount: mech.iceCount, keyCount: chosenLockCars.length },
+      allowedKeyColors,
+      () => this.nextRng()
+    );
+    assignedKeys.forEach((k, idx) => {
+      const targetCar = chosenLockCars[idx];
+      if (!targetCar) return;
+      const v = this.vehicles.get(targetCar.vehicleId);
+      if (v) v.lockedByKeyId = k.keyId;
+    });
+
+    // 3) 盲盒车：只挑被阻挡且未加锁的车，避免同一辆车叠过多干扰符号
+    const mysteryWant = mech.mysteryCount ?? 0;
+    if (mysteryWant > 0) {
+      const mysPool = blockedCars.filter((c) => !lockedVehicleIds.has(c.vehicleId));
+      for (let i = mysPool.length - 1; i > 0; i--) {
+        const j = Math.floor(this.nextRng() * (i + 1));
+        [mysPool[i], mysPool[j]] = [mysPool[j], mysPool[i]];
+      }
+      for (let i = 0; i < Math.min(mysteryWant, mysPool.length); i++) {
+        const v = this.vehicles.get(mysPool[i].vehicleId);
+        if (v) v.mystery = true;
+      }
+    }
+  }
+
+  /**
+   * 每当有车腾挪出库，立即检测所有已畅通的盲盒车并闪光揭晓真实颜色！
+   */
+  private revealClearMysteries(): void {
+    for (const car of this.dispatchSource.listCars()) {
+      if (car.reservedExiting) continue;
+      const v = this.vehicles.get(car.vehicleId);
+      if (!v || !v.mystery || v.state !== 'InDispatch') continue;
+      const chk = this.dispatchSource.checkClearPath(car.vehicleId, this.layoutRects.parkingLot);
+      if (chk.ok) {
+        v.mystery = false;
+        this.bus.publish('mysteryRevealed', {
+          vehicleId: v.id,
+          pos: { ...v.worldPos },
+          color: v.color as FruitColor,
+        });
+      }
+    }
+  }
+
+  /** 解除被指定 keyId 锁住的所有车辆 */
+  private unlockVehiclesByKeyId(keyId: number): Array<{ vehicleId: VehicleId; pos: Vec2 }> {
+    const unlocked: Array<{ vehicleId: VehicleId; pos: Vec2 }> = [];
+    for (const v of this.vehicles.values()) {
+      if (v.lockedByKeyId === keyId) {
+        delete v.lockedByKeyId;
+        unlocked.push({ vehicleId: v.id, pos: { ...v.worldPos } });
+        this.bus.publish('vehicleUnlocked', { vehicleId: v.id, keyId, pos: { ...v.worldPos } });
+      }
+    }
+    return unlocked;
+  }
 
   setDiamondsDirect(amount: number): void {
     this.diamonds = Math.max(0, Math.floor(amount));
@@ -303,9 +396,14 @@ export class GameController {
   getRecommendedDispatchVehicle(): { vehicleId: VehicleId; rect: { x: number; y: number; w: number; h: number } } | null {
     const inner = new Set<FruitColor>(this.board.innerRingIdleColors());
     const cars = this.dispatchSource.listCars();
-    const clearCars = cars.filter(
-      (c) => !c.reservedExiting && this.dispatchSource.checkClearPath(c.vehicleId, this.layoutRects.parkingLot).ok
-    );
+    const clearCars = cars.filter((c) => {
+      const vm = this.vehicles.get(c.vehicleId);
+      return (
+        !c.reservedExiting &&
+        vm?.lockedByKeyId === undefined &&
+        this.dispatchSource.checkClearPath(c.vehicleId, this.layoutRects.parkingLot).ok
+      );
+    });
     if (clearCars.length === 0) return null;
     clearCars.sort((a, b) => (inner.has(b.color) ? 1 : 0) - (inner.has(a.color) ? 1 : 0));
     const pick = clearCars[0];
@@ -529,6 +627,9 @@ export class GameController {
     if (v.state === 'InDispatch') {
       const removed = this.dispatchSource.forceRemoveCar(vehicleId);
       if (!removed) return false;
+      delete v.mystery;
+      delete v.lockedByKeyId;
+      this.revealClearMysteries();
     } else {
       this.parkingSlots.release(vehicleId);
       const vipIdx = this.vipSlots.indexOf(vehicleId);
@@ -573,6 +674,8 @@ export class GameController {
     }
     for (const car of this.dispatchSource.listCars()) {
       if (car.reservedExiting) continue;
+      const cv = this.vehicles.get(car.vehicleId);
+      if (cv?.lockedByKeyId !== undefined) continue;
       const chk = this.dispatchSource.checkClearPath(car.vehicleId, this.layoutRects.parkingLot);
       if (chk.ok && !prio.includes(car.color)) {
         prio.push(car.color);
@@ -682,6 +785,14 @@ export class GameController {
     }
 
     const check = this.dispatchSource.checkClearPath(vehicleId, this.layoutRects.parkingLot);
+    if (v.lockedByKeyId !== undefined) {
+      this.bus.publish('vehicleBlocked', {
+        vehicleId,
+        blockerId: null,
+        dir: check.dir,
+      });
+      return { ok: false, reason: 'locked_by_key' };
+    }
     if (!check.ok) {
       this.bus.publish('vehicleBlocked', {
         vehicleId,
@@ -689,6 +800,14 @@ export class GameController {
         dir: check.dir,
       });
       return { ok: false, reason: 'blocked_by_other_car' };
+    }
+    if (v.mystery) {
+      v.mystery = false;
+      this.bus.publish('mysteryRevealed', {
+        vehicleId: v.id,
+        pos: { ...v.worldPos },
+        color: v.color as FruitColor,
+      });
     }
 
     const directToTrack = this.hasUnclaimedInnerIdleFruit(v.color);
@@ -903,6 +1022,7 @@ export class GameController {
           this.dispatchSource.commitTailCleared(v.id);
           this.releaseReservation(v.reservationId);
           v.reservationId = undefined;
+          this.revealClearMysteries();
 
           if (target === 'track') {
             this.launchVehicleOntoTrack(v);
@@ -1056,11 +1176,23 @@ export class GameController {
         if (v.remaining <= 0) break;
         // 严格只消除临路第 0 层 (圆形 ring=0 / 矩形 depth=0) 且 Idle 的果蔬
         const tile = this.board.getTileAt(0, hit.slotIndex);
-        if (!tile || tile.state !== 'Idle') continue;
+        if (!tile || tile.state !== 'Idle' || (tile.iceLayers && tile.iceLayers > 0)) continue;
         if (v.color !== 'rainbow' && tile.color !== v.color) continue;
 
         const removed = this.board.removeTile(tile.id);
         if (!removed) continue;
+        if (removed.keyId !== undefined) {
+          const unlockedTargets = this.unlockVehiclesByKeyId(removed.keyId);
+          this.bus.publish('keyCollected', {
+            keyId: removed.keyId,
+            fromPos: { ...removed.logicalPos },
+            unlockedTargets,
+          });
+        }
+        const thawedList = this.board.thawAdjacentTiles(0, hit.slotIndex);
+        for (const th of thawedList) {
+          this.bus.publish('tileThawed', th);
+        }
         v.remaining -= 1;
         v.collectedThisLoop = (v.collectedThisLoop ?? 0) + 1;
         v.stalledLoops = 0;
@@ -1217,7 +1349,7 @@ export class GameController {
         v.state === 'OnTrack' &&
         v.remaining > 0 &&
         (!this.parkingSlots.isFull() ||
-          (v.stalledLoops ?? 0) === 0 ||
+          (v.stalledLoops ?? 0) < 2 ||
           this.board.hasInnerRingColor(v.color, true))
     );
 
@@ -1229,6 +1361,8 @@ export class GameController {
     let dispatchCanAdvance = false;
     for (const car of this.dispatchSource.listCars()) {
       if (car.reservedExiting) continue;
+      const cv = this.vehicles.get(car.vehicleId);
+      if (cv?.lockedByKeyId !== undefined) continue;
       const chk = this.dispatchSource.checkClearPath(car.vehicleId, this.layoutRects.parkingLot);
       if (!chk.ok) continue;
       const matchInner = innerSet.has(car.color);

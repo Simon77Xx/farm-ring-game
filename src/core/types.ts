@@ -119,12 +119,25 @@ export interface CapacityConfig {
   maxOnTrackVehicles: number;
 }
 
+export type MechanicTag = 'mystery' | 'ice' | 'key_lock';
+
+export interface LevelMechanicsConfig {
+  /** 被前方挡住的车辆中隐藏颜色的盲盒车数量 */
+  mysteryCount?: number;
+  /** 场上临路/前排覆盖冰冻层的果蔬数量（邻格收集即融化） */
+  iceCount?: number;
+  /** 钥匙果 ↔ 锁链车联动对数 */
+  keyLockCount?: number;
+}
+
 export interface ParkingGridCarConfig {
   color: FruitColor;
   size: VehicleSize;
   dir: GridDir;
   row: number;
   col: number;
+  mystery?: boolean;
+  lockedByKeyId?: number;
 }
 
 export interface ParkingGridConfig {
@@ -178,6 +191,8 @@ export interface LevelConfig {
   dispatchMode: 'ParkingJam' | 'ColumnQueue';
   parkingGrid: ParkingGridConfig;
   columnQueues?: { color: FruitColor; size: VehicleSize }[][];
+  /** Phase 2 可选机关配置（未填或全 0 时完全退回纯净模式） */
+  mechanics?: LevelMechanicsConfig;
 }
 
 export interface TileModel {
@@ -193,6 +208,10 @@ export interface TileModel {
   stackLevel: number;
   logicalPos: Vec2;
   targetSize: number;
+  /** 若存在，代表该果蔬携带钥匙，收集后即解锁对应 lockedByKeyId 的锁链车 */
+  keyId?: number;
+  /** 冰冻层数 (>0 时不可直接收集，相邻果蔬收集时自动融化 1 层) */
+  iceLayers?: number;
 }
 
 export interface VehicleModel {
@@ -216,6 +235,10 @@ export interface VehicleModel {
   isVip?: boolean;
   stalledLoops?: number;
   collectedThisLoop?: number;
+  /** true 表示处于盲盒未揭晓状态（被前车挡住时不暴露颜色，前方畅通自动揭晓） */
+  mystery?: boolean;
+  /** 若存在，表示被铁链锁定，需先收集对应 keyId 的钥匙果解锁 */
+  lockedByKeyId?: number;
 }
 
 export interface TileMoveStep {
@@ -325,6 +348,10 @@ export interface EventMap {
   slotExpanded: { newSlotCount: number; maxSlots: number };
   diamondsChanged: { diamonds: number; delta: number; reason: string };
   feverChanged: { active: boolean; charge: number; remainSec: number };
+  keyCollected: { keyId: number; fromPos: Vec2; unlockedTargets: Array<{ vehicleId: VehicleId; pos: Vec2 }> };
+  vehicleUnlocked: { vehicleId: VehicleId; keyId: number; pos: Vec2 };
+  tileThawed: { tileId: TileId; pos: Vec2; color: FruitColor };
+  mysteryRevealed: { vehicleId: VehicleId; pos: Vec2; color: FruitColor };
   gameStatusChanged: { status: GameStatus; reason: string };
   stateRestored: { levelId: number; mode: BoardMode; levelGen: number };
 }

@@ -62,6 +62,15 @@ export interface IBoardModel {
     pureVehicleDemandByColor: Partial<Record<FruitColor, number>>
   ): boolean;
   sortFruitsForPriority(priorityColors: FruitColor[]): number;
+  applyMechanics(
+    cfg: { iceCount?: number; keyCount?: number },
+    allowedKeyColors: FruitColor[],
+    rng: () => number
+  ): Array<{ keyId: number; tileId: TileId; color: FruitColor }>;
+  thawAdjacentTiles(
+    ringOrDepth: number,
+    slotOrLane: number
+  ): Array<{ tileId: TileId; pos: Vec2; color: FruitColor }>;
   unlockTiles(tileIds: TileId[], token: AnimToken): void;
   serialize(): SerializedBoardData;
   restore(data: SerializedBoardData): void;
@@ -261,7 +270,7 @@ export class BoardModel implements IBoardModel {
     if (!row) return [];
     for (let i = 0; i < row.length; i++) {
       const t = this.getTileAt(0, i);
-      if (t && t.state === 'Idle') set.add(t.color);
+      if (t && t.state === 'Idle' && !(t.iceLayers && t.iceLayers > 0)) set.add(t.color);
     }
     return Array.from(set);
   }
@@ -272,7 +281,7 @@ export class BoardModel implements IBoardModel {
     let cnt = 0;
     for (let i = 0; i < row.length; i++) {
       const t = this.getTileAt(0, i);
-      if (t && t.state === 'Idle' && (color === 'rainbow' || t.color === color)) cnt++;
+      if (t && t.state === 'Idle' && !(t.iceLayers && t.iceLayers > 0) && (color === 'rainbow' || t.color === color)) cnt++;
     }
     return cnt;
   }
@@ -282,17 +291,18 @@ export class BoardModel implements IBoardModel {
     if (!row) return false;
     for (let i = 0; i < row.length; i++) {
       const t = this.getTileAt(0, i);
-      if (!t || t.state === 'Removed') continue;
+      if (!t || t.state === 'Removed' || (t.iceLayers && t.iceLayers > 0)) continue;
       if (!includeMoving && t.state !== 'Idle') continue;
       if (color === 'rainbow' || t.color === color) return true;
     }
     return false;
   }
 
-  /** 严格最内圈消除守卫：绝不允许消除第 1~K-1 圈外圈果蔬 */
+  /** 严格最内圈消除守卫：绝不允许消除第 1~K-1 圈外圈果蔬或冰冻中果蔬 */
   removeTile(id: TileId): TileModel | null {
     const t = this.tiles.get(id);
     if (!t || t.state !== 'Idle' || t.ring !== 0) return null;
+    if (t.iceLayers && t.iceLayers > 0) return null;
     t.state = 'Removed';
     t.lockToken = 0;
     if (this.rings[0]?.[t.slot] === id) {
@@ -354,7 +364,7 @@ export class BoardModel implements IBoardModel {
     for (let k = 0; k < K; k++) {
       for (let i = 0; i < N; i++) {
         const t = this.getTileAt(k, i);
-        if (t && t.state !== 'Removed') {
+        if (t && t.state !== 'Removed' && !t.keyId && !(t.iceLayers && t.iceLayers > 0)) {
           t.state = 'Idle';
           t.lockToken = 0;
           occupiedSlots.push({ ring: k, slot: i, tile: t });
@@ -391,6 +401,88 @@ export class BoardModel implements IBoardModel {
       tile.lockToken = 0;
     }
     return movedCount;
+  }
+
+  applyMechanics(
+    cfg: { iceCount?: number; keyCount?: number },
+    allowedKeyColors: FruitColor[],
+    rng: () => number
+  ): Array<{ keyId: number; tileId: TileId; color: FruitColor }> {
+    const row0 = this.rings[0];
+    if (!row0) return [];
+    const n = row0.length;
+    const allowedSet = new Set(allowedKeyColors);
+    const assignedKeys: Array<{ keyId: number; tileId: TileId; color: FruitColor }> = [];
+
+    // 1) 放置隔格冰冻果蔬（确保每颗冰冻果蔬左右至少有一颗未冰冻可收集邻格，防死锁）
+    const iceWant = Math.min(cfg.iceCount ?? 0, Math.floor(n / 2));
+    if (iceWant > 0) {
+      const candidates: number[] = [];
+      for (let i = 0; i < n; i++) {
+        const t = this.getTileAt(0, i);
+        if (t && t.state === 'Idle' && !t.keyId) candidates.push(i);
+      }
+      for (let i = candidates.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+      }
+      const frozenSlots = new Set<number>();
+      for (const s of candidates) {
+        if (frozenSlots.size >= iceWant) break;
+        if (frozenSlots.has((s - 1 + n) % n) || frozenSlots.has((s + 1) % n)) continue;
+        const t = this.getTileAt(0, s);
+        if (!t) continue;
+        t.iceLayers = 1;
+        frozenSlots.add(s);
+      }
+    }
+
+    // 2) 放置钥匙果（优先在第 0 圈非冰冻、颜色在 allowedKeyColors 内的果蔬上）
+    const keyWant = cfg.keyCount ?? 0;
+    if (keyWant > 0) {
+      const preferred: TileModel[] = [];
+      const fallback: TileModel[] = [];
+      for (let i = 0; i < n; i++) {
+        const t = this.getTileAt(0, i);
+        if (!t || t.state !== 'Idle' || t.keyId) continue;
+        if (allowedSet.has(t.color) && !(t.iceLayers && t.iceLayers > 0)) preferred.push(t);
+        else if (!(t.iceLayers && t.iceLayers > 0)) fallback.push(t);
+      }
+      const pool = [...preferred, ...fallback];
+      for (let k = 1; k <= keyWant && pool.length > 0; k++) {
+        const idx = Math.floor(rng() * Math.min(pool.length, Math.max(1, preferred.length > 0 ? preferred.length : pool.length)));
+        const tile = pool.splice(idx, 1)[0];
+        if (preferred.length > 0) preferred.shift();
+        tile.keyId = k;
+        assignedKeys.push({ keyId: k, tileId: tile.id, color: tile.color });
+      }
+    }
+    return assignedKeys;
+  }
+
+  thawAdjacentTiles(
+    ring: number,
+    slot: number
+  ): Array<{ tileId: TileId; pos: Vec2; color: FruitColor }> {
+    const row0 = this.rings[0];
+    if (!row0 || ring !== 0) return [];
+    const n = row0.length;
+    const neighbors: Array<[number, number]> = [
+      [0, (slot - 1 + n) % n],
+      [0, (slot + 1) % n],
+      [1, slot],
+    ];
+    const thawed: Array<{ tileId: TileId; pos: Vec2; color: FruitColor }> = [];
+    for (const [nr, ns] of neighbors) {
+      const t = this.getTileAt(nr, ns);
+      if (!t || t.state === 'Removed' || !t.iceLayers || t.iceLayers <= 0) continue;
+      t.iceLayers -= 1;
+      if (t.iceLayers <= 0) {
+        delete t.iceLayers;
+        thawed.push({ tileId: t.id, pos: { ...t.logicalPos }, color: t.color });
+      }
+    }
+    return thawed;
   }
 
   moveTileLogical(id: TileId, toRing: number, toSlot: number, lockToken: AnimToken): void {

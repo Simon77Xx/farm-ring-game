@@ -2,7 +2,7 @@ import { COLOR_HEX_MAP } from '../../config/themeConfig';
 import type { GameController } from '../../core/GameController';
 import type { FruitColor, GridDir, Vec2, VehicleId } from '../../core/types';
 import type { AssetLoader } from '../AssetLoader';
-import { roundRect } from './drawUtils';
+import { drawKeyIcon, roundRect } from './drawUtils';
 import type {
   BlockedShakeFx,
   CarPopFx,
@@ -12,8 +12,16 @@ import type {
   SpawnerFlashFx,
 } from './types';
 
+interface FlyingKeyFx {
+  from: Vec2;
+  to: Vec2;
+  elapsed: number;
+  duration: number;
+}
+
 export class FxRenderer {
   private flyingFruits: FlyingFruitFx[] = [];
+  private flyingKeys: FlyingKeyFx[] = [];
   private particles: ParticleFx[] = [];
   private floatTexts: FloatTextFx[] = [];
   shakes = new Map<VehicleId, BlockedShakeFx>();
@@ -30,6 +38,7 @@ export class FxRenderer {
 
   clearAll(): void {
     this.flyingFruits = [];
+    this.flyingKeys = [];
     this.particles = [];
     this.floatTexts = [];
     this.shakes.clear();
@@ -177,6 +186,29 @@ export class FxRenderer {
     this.floatTexts.push({ text, x, y, color, size, elapsed: 0, duration: 0.9 });
   }
 
+  spawnKeyFly(from: Vec2, to: Vec2): void {
+    this.flyingKeys.push({ from: { ...from }, to: { ...to }, elapsed: 0, duration: 0.52 });
+    this.spawnBurst(from.x, from.y, '#facc15', 14);
+  }
+
+  spawnIceBreak(x: number, y: number): void {
+    for (let i = 0; i < 12; i++) {
+      const ang = (Math.PI * 2 * i) / 12 + Math.random() * 0.4;
+      const spd = 45 + Math.random() * 85;
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 20,
+        color: i % 2 === 0 ? '#e0f2fe' : '#38bdf8',
+        size: 3.5 + Math.random() * 3.5,
+        gravity: 160,
+        elapsed: 0,
+        duration: 0.36 + Math.random() * 0.16,
+      });
+    }
+  }
+
   getScreenShakeOffset(): Vec2 {
     if (this.screenShakeTimer <= 0) return { x: 0, y: 0 };
     const amp = this.screenShakeAmp * Math.min(1, this.screenShakeTimer * 6);
@@ -198,6 +230,15 @@ export class FxRenderer {
       const f = this.flyingFruits[i];
       f.elapsed += scaledDt > 0 ? scaledDt : rawDt;
       if (f.elapsed >= f.duration) this.flyingFruits.splice(i, 1);
+    }
+
+    for (let i = this.flyingKeys.length - 1; i >= 0; i--) {
+      const fk = this.flyingKeys[i];
+      fk.elapsed += rawDt;
+      if (fk.elapsed >= fk.duration) {
+        this.spawnBurst(fk.to.x, fk.to.y, '#fde047', 18);
+        this.flyingKeys.splice(i, 1);
+      }
     }
 
     for (let i = this.particles.length - 1; i >= 0; i--) {
@@ -246,6 +287,28 @@ export class FxRenderer {
       ctx.translate(x, y);
       ctx.rotate(t * Math.PI * 0.9);
       if (img) ctx.drawImage(img, -sz / 2, -sz / 2, sz, sz);
+      ctx.restore();
+    }
+
+    // 跨盘面飞行的金色解锁钥匙（钥匙果 -> 锁链车）
+    for (const fk of this.flyingKeys) {
+      const t = Math.min(1, fk.elapsed / fk.duration);
+      const ease = 1 - Math.pow(1 - t, 3);
+      const x = fk.from.x + (fk.to.x - fk.from.x) * ease;
+      const y = fk.from.y + (fk.to.y - fk.from.y) * ease - Math.sin(t * Math.PI) * 58;
+      ctx.save();
+      ctx.shadowColor = '#facc15';
+      ctx.shadowBlur = 18;
+      ctx.translate(x, y);
+      ctx.rotate(t * Math.PI * 2);
+      ctx.beginPath();
+      ctx.arc(0, 0, 18, 0, Math.PI * 2);
+      ctx.fillStyle = '#facc15';
+      ctx.fill();
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = '#78350f';
+      ctx.stroke();
+      drawKeyIcon(ctx, 0, 0, 15, '#78350f');
       ctx.restore();
     }
 

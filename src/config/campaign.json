@@ -1,0 +1,110 @@
+[
+  {
+    "order": 1,
+    "levelId": 1,
+    "mode": "circular",
+    "title": "第 1 关",
+    "difficulty": "easy",
+    "tag": "新手果园",
+    "mechanics": {}
+  },
+  {
+    "order": 2,
+    "levelId": 101,
+    "mode": "rect",
+    "title": "第 2 关",
+    "difficulty": "easy",
+    "tag": "三弯初探",
+    "mechanics": {}
+  },
+  {
+    "order": 3,
+    "levelId": 2,
+    "mode": "circular",
+    "title": "第 3 关",
+    "difficulty": "normal",
+    "tag": "神秘盲盒",
+    "mechanics": { "mysteryCount": 5 }
+  },
+  {
+    "order": 4,
+    "levelId": 102,
+    "mode": "rect",
+    "title": "第 4 关",
+    "difficulty": "hard",
+    "tag": "盲盒高塔",
+    "mechanics": { "mysteryCount": 6 }
+  },
+  {
+    "order": 5,
+    "levelId": 3,
+    "mode": "circular",
+    "title": "第 5 关",
+    "difficulty": "easy",
+    "tag": "初冬冰果",
+    "mechanics": { "iceCount": 4 }
+  },
+  {
+    "order": 6,
+    "levelId": 103,
+    "mode": "rect",
+    "title": "第 6 关",
+    "difficulty": "normal",
+    "tag": "霜冻驿站",
+    "mechanics": { "iceCount": 5 }
+  },
+  {
+    "order": 7,
+    "levelId": 4,
+    "mode": "circular",
+    "title": "第 7 关",
+    "difficulty": "normal",
+    "tag": "密钥启程",
+    "mechanics": { "keyLockCount": 2 }
+  },
+  {
+    "order": 8,
+    "levelId": 104,
+    "mode": "rect",
+    "title": "第 8 关",
+    "difficulty": "boss",
+    "tag": "金秋首领",
+    "mechanics": { "keyLockCount": 2, "mysteryCount": 6 }
+  },
+  {
+    "order": 9,
+    "levelId": 5,
+    "mode": "circular",
+    "title": "第 9 关",
+    "difficulty": "easy",
+    "tag": "冰盒狂欢",
+    "mechanics": { "iceCount": 4, "mysteryCount": 5 }
+  },
+  {
+    "order": 10,
+    "levelId": 105,
+    "mode": "rect",
+    "title": "第 10 关",
+    "difficulty": "normal",
+    "tag": "星夜密钥",
+    "mechanics": { "keyLockCount": 2, "iceCount": 5 }
+  },
+  {
+    "order": 11,
+    "levelId": 6,
+    "mode": "circular",
+    "title": "第 11 关",
+    "difficulty": "hard",
+    "tag": "极限满仓",
+    "mechanics": { "keyLockCount": 2, "iceCount": 5, "mysteryCount": 6 }
+  },
+  {
+    "order": 12,
+    "levelId": 106,
+    "mode": "rect",
+    "title": "第 12 关",
+    "difficulty": "boss",
+    "tag": "庄园之巅",
+    "mechanics": { "keyLockCount": 3, "iceCount": 6, "mysteryCount": 8 }
+  }
+]

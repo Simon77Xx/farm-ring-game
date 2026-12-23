@@ -236,7 +236,7 @@ export class GameApp {
     this.isDailyMode = false;
     this.currentOrder = meta.order;
     this.screen = 'playing';
-    this.switchLevel(meta.levelId);
+    this.switchLevel(meta.levelId, undefined, meta.mechanics);
     if (meta.order === 1 && !this.progression.state.ftueCompleted) {
       this.ftueStepsDone = 0;
     }
@@ -270,8 +270,15 @@ export class GameApp {
     this.switchLevel(cfg.levelId);
   }
 
-  switchLevel(levelId: number, policy?: CapacityPolicy): void {
-    const cfg = getLevelById(levelId);
+  switchLevel(
+    levelId: number,
+    policy?: CapacityPolicy,
+    mechanicsOverride?: import('../core/types').LevelMechanicsConfig
+  ): void {
+    const baseCfg = getLevelById(levelId);
+    const found = this.progression.getMetaByLevelId(levelId);
+    const mech = mechanicsOverride ?? found?.mechanics;
+    const cfg = mech ? { ...baseCfg, mechanics: mech } : baseCfg;
     this.animRegistry.stopAllAndInvalidate();
     this.renderer.clearEffects();
     this.renderer.setActiveModal({ type: 'none' });
@@ -280,21 +287,26 @@ export class GameApp {
     this.core.loadLevel(cfg, policy ?? this.core.getCapacityPolicy());
     this.core.setDiamondsDirect(this.progression.state.diamonds);
 
-    const found = this.progression.getMetaByLevelId(levelId);
     if (found) this.currentOrder = found.order;
+
+    const mechHint: string[] = [];
+    if (mech?.keyLockCount) mechHint.push(`🔑钥匙锁链×${mech.keyLockCount}`);
+    if (mech?.iceCount) mechHint.push(`❄冰冻果蔬×${mech.iceCount}`);
+    if (mech?.mysteryCount) mechHint.push(`?盲盒车×${mech.mysteryCount}`);
+    const mechSub = mechHint.length > 0 ? `本关机关：${mechHint.join(' · ')}` : '';
 
     const mIdx = cfg.modeLevelIndex ?? 1;
     const isRect = cfg.mode === 'rect';
-    if (mIdx === 2) {
+    if (mechHint.length > 0 && found?.difficulty === 'boss') {
+      this.renderer.showLevelIntro(`👑 第 ${found.order} 关 · ${found.tag}`, mechSub, 2.0);
+    } else if (mechHint.length > 0) {
+      this.renderer.showLevelIntro(`⚡ 主线第 ${found?.order ?? mIdx} 关 · ${found?.tag ?? cfg.name}`, mechSub, 1.9);
+    } else if (mIdx === 2) {
       this.renderer.showLevelIntro(
         isRect ? '🔥 矩形高塔 · 难度飙升！' : '🔥 九色环轨 · 难度飙升！',
         isRect ? '三弯蛇道 · 4层异色高塔 · 满格9色车阵' : '满格9色车阵 · 6圈大果持续续补',
         1.6
       );
-    } else if (mIdx > 2 && found?.difficulty === 'boss') {
-      this.renderer.showLevelIntro(`👑 ${found.tag}`, '高难首领关 · 善用连胜与道具', 1.8);
-    } else if (mIdx > 2) {
-      this.renderer.showLevelIntro(`⚡ 主线第 ${this.currentOrder} 关`, found?.tag ?? '新一轮 1:1 挑战开始', 1.5);
     }
   }
 
@@ -444,6 +456,27 @@ export class GameApp {
       } else if (!ev.active) {
         this.prevFeverActive = false;
       }
+    }, isAlive);
+
+    this.core.bus.subscribe('keyCollected', (ev) => {
+      this.sound.playUnlockChain();
+      this.host.triggerHaptic('heavy');
+      for (const target of ev.unlockedTargets) {
+        this.renderer.spawnKeyFly(ev.fromPos, target.pos);
+        this.renderer.spawnFloatText('铁链已解锁!', target.pos.x, target.pos.y - 26, '#fde047', 22);
+      }
+      this.renderer.showBanner('已收集钥匙果，对应锁链车已解锁！', 1.9);
+    }, isAlive);
+
+    this.core.bus.subscribe('tileThawed', (ev) => {
+      this.sound.playIceCrack();
+      this.renderer.spawnIceBreak(ev.pos.x, ev.pos.y);
+    }, isAlive);
+
+    this.core.bus.subscribe('mysteryRevealed', (ev) => {
+      this.sound.playMysteryReveal();
+      this.renderer.spawnBurst(ev.pos.x, ev.pos.y, '#e879f9', 14);
+      this.renderer.spawnFloatText('盲盒揭晓!', ev.pos.x, ev.pos.y - 24, '#f5d0fe', 20);
     }, isAlive);
 
     this.core.bus.subscribe('tileSpawned', (ev) => {
@@ -669,7 +702,9 @@ export class GameApp {
         case 'dispatch_car':
           if (r.vehicleId !== undefined) {
             const res = this.core.clickDispatchVehicle(r.vehicleId);
-            if (!res.ok && res.reason === 'parking_slots_full') {
+            if (!res.ok && res.reason === 'locked_by_key') {
+              this.renderer.showBanner('🔒 请先收集上方带 🔑 钥匙的果蔬解锁！', 1.6);
+            } else if (!res.ok && res.reason === 'parking_slots_full') {
               this.sound.playBlocked();
               this.renderer.showBanner('候车槽已满！可看广告扩容或使用道具', 1.3);
             } else if (!res.ok && res.reason === 'track_capacity_full') {

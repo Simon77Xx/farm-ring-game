@@ -23,7 +23,7 @@ export class DefaultStateEvaluator implements IGameStateEvaluator {
     }
 
     const parkingFull = snap.parkedVehicles.length >= snap.parkingSlotCount;
-    if (parkingFull && snap.onTrackCount === 0 && !snap.canMakeProgress) {
+    if (parkingFull && !snap.canMakeProgress) {
       return { status: 'Lost', reason: 'parking_full_and_no_progress' };
     }
 
